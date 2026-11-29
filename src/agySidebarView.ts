@@ -17,6 +17,7 @@
 import { ItemView, Notice, WorkspaceLeaf, setIcon } from "obsidian";
 import { AgyServerSnapshot } from "./agyServerManager";
 import { formatJobNotesLabel, SlideFlowCliJob } from "./activeJobsTracker";
+import { DreamInboxWatcherSnapshot } from "./dreamInboxWatcher";
 import { QuotaEntry, QuotaSnapshot } from "./quotaTracker";
 import { CliSessionBatch, ReviewComment } from "./reviewStore";
 
@@ -30,6 +31,7 @@ export interface AgySidebarCallbacks {
 		projectId?: string | null,
 		overrideInstanceId?: string | null
 	) => string | null;
+	getWatcherSnapshot: () => DreamInboxWatcherSnapshot;
 	getQuotaSnapshot: () => QuotaSnapshot;
 	getJobs: () => SlideFlowCliJob[];
 	getFailedBatches: () => CliSessionBatch[];
@@ -38,6 +40,13 @@ export interface AgySidebarCallbacks {
 	onStartServer: () => void;
 	onStopServer: () => void;
 	onRestartServer: () => Promise<void>;
+	onStartWatcher: () => void;
+	onPauseWatcher: () => void;
+	onResumeWatcher: () => void;
+	onStopWatcher: () => void;
+	onRestartWatcher: () => void;
+	onPollWatcherNow: () => Promise<void>;
+	onOpenWatcherSettings: () => void;
 	onRefreshAll: () => Promise<void>;
 	onRefreshQuotas: () => Promise<void>;
 	onRetryFailedBatch: (groupKey: string) => Promise<void>;
@@ -45,6 +54,7 @@ export interface AgySidebarCallbacks {
 	onSendNewPending: () => Promise<void>;
 	onRemoveHistoryJob: (jobId: string) => Promise<void>;
 	subscribeServer: (listener: () => void) => () => void;
+	subscribeWatcher: (listener: () => void) => () => void;
 	subscribeJobs: (listener: () => void) => () => void;
 	subscribeQuotas: (listener: () => void) => () => void;
 }
@@ -91,6 +101,7 @@ function getBatchNotesLabel(batch: CliSessionBatch): string {
 export class AgySidebarView extends ItemView {
 	private callbacks: AgySidebarCallbacks;
 	private unsubServer: (() => void) | null = null;
+	private unsubWatcher: (() => void) | null = null;
 	private unsubJobs: (() => void) | null = null;
 	private unsubQuotas: (() => void) | null = null;
 	private pendingDiscardConfirmKey: string | null = null;
@@ -116,6 +127,7 @@ export class AgySidebarView extends ItemView {
 
 	public async onOpen(): Promise<void> {
 		this.unsubServer = this.callbacks.subscribeServer(() => this.render());
+		this.unsubWatcher = this.callbacks.subscribeWatcher(() => this.render());
 		this.unsubJobs = this.callbacks.subscribeJobs(() => this.render());
 		this.unsubQuotas = this.callbacks.subscribeQuotas(() => this.render());
 		this.render();
@@ -125,6 +137,10 @@ export class AgySidebarView extends ItemView {
 		if (this.unsubServer) {
 			this.unsubServer();
 			this.unsubServer = null;
+		}
+		if (this.unsubWatcher) {
+			this.unsubWatcher();
+			this.unsubWatcher = null;
 		}
 		if (this.unsubJobs) {
 			this.unsubJobs();
@@ -147,6 +163,7 @@ export class AgySidebarView extends ItemView {
 		container.addClass("slideflow-agy-sidebar");
 
 		const serverSnap = this.callbacks.getServerSnapshot();
+		const watcherSnap = this.callbacks.getWatcherSnapshot();
 		const quotaSnap = this.callbacks.getQuotaSnapshot();
 		const jobs = this.callbacks.getJobs();
 		const failedBatches = this.callbacks.getFailedBatches();
@@ -168,6 +185,7 @@ export class AgySidebarView extends ItemView {
 		);
 
 		this.renderServerCard(container, serverSnap);
+		this.renderWatcherCard(container, watcherSnap);
 		this.renderQuotasCard(container, quotaSnap);
 
 		if (runningJobs.length > 0) {
@@ -183,6 +201,166 @@ export class AgySidebarView extends ItemView {
 		}
 
 		this.renderHistorySection(container, historyJobs, serverSnap, vaultPath);
+	}
+
+	private renderWatcherCard(container: HTMLElement, snap: DreamInboxWatcherSnapshot): void {
+		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
+
+		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
+		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
+		const dotClass =
+			snap.status === "active"
+				? "is-connected"
+				: snap.status === "processing"
+					? "is-processing"
+					: snap.status === "paused"
+						? "is-starting"
+						: snap.status === "error"
+							? "is-error"
+							: "is-stopped";
+		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+
+		let titleText = "Watcher · Arrêté";
+		if (snap.status === "active") titleText = "Watcher · Actif";
+		else if (snap.status === "processing") titleText = "Watcher · Traitement…";
+		else if (snap.status === "paused") titleText = "Watcher · En pause";
+		else if (snap.status === "error") titleText = "Watcher · Erreur";
+		else if (snap.status === "unconfigured") titleText = "Watcher · Non configuré";
+
+		statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
+
+		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
+
+		if (snap.status === "unconfigured") {
+			const cfgBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: {
+					title: "Configurer Google Drive OAuth dans les réglages SlideFlow",
+					"aria-label": "Configurer",
+				},
+			});
+			setIcon(cfgBtn, "settings");
+			cfgBtn.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
+		} else {
+			if (snap.status === "active" || snap.status === "paused" || snap.status === "error") {
+				const pollBtn = controls.createEl("button", {
+					cls: "sf-agy-icon-btn",
+					attr: {
+						title: "Vérifier Dream_Inbox maintenant",
+						"aria-label": "Vérifier maintenant",
+					},
+				});
+				setIcon(pollBtn, "refresh-cw");
+				pollBtn.addEventListener("click", () => {
+					void this.callbacks.onPollWatcherNow();
+				});
+			}
+
+			if (snap.status === "active" || snap.status === "processing") {
+				const pauseBtn = controls.createEl("button", {
+					cls: "sf-agy-icon-btn",
+					attr: {
+						title: "Mettre le Watcher en pause",
+						"aria-label": "Pause",
+					},
+				});
+				setIcon(pauseBtn, "pause");
+				pauseBtn.addEventListener("click", () => this.callbacks.onPauseWatcher());
+			} else if (snap.status === "paused") {
+				const resumeBtn = controls.createEl("button", {
+					cls: "sf-agy-icon-btn",
+					attr: {
+						title: "Reprendre le Watcher",
+						"aria-label": "Reprendre",
+					},
+				});
+				setIcon(resumeBtn, "play");
+				resumeBtn.addEventListener("click", () => this.callbacks.onResumeWatcher());
+			} else {
+				const startBtn = controls.createEl("button", {
+					cls: "sf-agy-icon-btn",
+					attr: {
+						title: "Démarrer le Watcher Dream_Inbox",
+						"aria-label": "Démarrer",
+					},
+				});
+				setIcon(startBtn, "play");
+				startBtn.addEventListener("click", () => this.callbacks.onStartWatcher());
+			}
+
+			const restartBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: {
+					title: "Redémarrer le Watcher Dream_Inbox",
+					"aria-label": "Redémarrer",
+				},
+			});
+			setIcon(restartBtn, "rotate-cw");
+			restartBtn.addEventListener("click", () => this.callbacks.onRestartWatcher());
+
+			if (snap.status !== "stopped") {
+				const stopBtn = controls.createEl("button", {
+					cls: "sf-agy-icon-btn",
+					attr: {
+						title: "Arrêter le Watcher Dream_Inbox",
+						"aria-label": "Arrêter",
+					},
+				});
+				setIcon(stopBtn, "square");
+				stopBtn.addEventListener("click", () => this.callbacks.onStopWatcher());
+			}
+		}
+
+		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
+		metaRow.createSpan({ cls: "sf-agy-pill is-inbox", text: `📥 ${snap.folderName}` });
+		metaRow.createSpan({ cls: "sf-agy-pill", text: `${snap.pollIntervalSec}s` });
+		if (snap.lastPollAt) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `vu ${formatHHMM(snap.lastPollAt)}`,
+			});
+		}
+		if (snap.processedCount > 0) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `${snap.processedCount} traité${snap.processedCount > 1 ? "s" : ""}`,
+			});
+		}
+
+		if (snap.currentFileName) {
+			card.createDiv({
+				cls: "sf-agy-live-step",
+				text: snap.statusDetail || `📥 ${snap.currentFileName}`,
+			});
+		} else if (snap.recentProcessed.length > 0 && !snap.lastError) {
+			const last = snap.recentProcessed[0];
+			const shortName =
+				last.fileName.length > 36 ? `${last.fileName.slice(0, 36)}…` : last.fileName;
+			card.createDiv({
+				cls: "sf-agy-meta-muted sf-agy-watcher-last",
+				text: `Dernier : ${shortName} (${formatHHMM(last.processedAt)})`,
+				attr: { title: `${last.fileName}\nArchive : ${last.archivedPath}` },
+			});
+		}
+
+		if (snap.lastError) {
+			card.createDiv({
+				cls: "sf-agy-error-note",
+				text: snap.lastError.length > 160 ? `${snap.lastError.slice(0, 160)}…` : snap.lastError,
+			});
+		}
+
+		if (snap.status === "unconfigured") {
+			const setupBtn = card.createEl("button", {
+				cls: "sf-agy-btn is-primary sf-agy-btn-full",
+				text: "Connecter Google Drive",
+			});
+			const icon = setupBtn.createSpan({ cls: "sf-agy-btn-icon" });
+			setupBtn.prepend(icon);
+			setIcon(icon, "hard-drive");
+			setupBtn.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
+		}
 	}
 
 	private formatResetShort(iso: string | null): string {
@@ -435,8 +613,8 @@ export class AgySidebarView extends ItemView {
 
 			const meta = card.createDiv({ cls: "sf-agy-meta-row" });
 			meta.createSpan({
-				cls: "sf-agy-pill",
-				text: `${job.commentCount} comm.`,
+				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
+				text: job.source === "dream_inbox" ? "📥 Dream_Inbox" : `${job.commentCount} comm.`,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });
@@ -691,8 +869,8 @@ export class AgySidebarView extends ItemView {
 
 			const meta = card.createDiv({ cls: "sf-agy-meta-row" });
 			meta.createSpan({
-				cls: "sf-agy-pill",
-				text: `${job.commentCount} comm.`,
+				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
+				text: job.source === "dream_inbox" ? "📥 Dream_Inbox" : `${job.commentCount} comm.`,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });

@@ -78,6 +78,19 @@ import {
 } from "./antigravityHubClient";
 import { AgySidebarView, SLIDEFLOW_AGY_VIEW_TYPE } from "./agySidebarView";
 import { QuotaTracker } from "./quotaTracker";
+import {
+	ActiveOAuthSession,
+	startDreamInboxLoopbackOAuth,
+} from "./dreamInboxDriveClient";
+import {
+	buildDreamInboxOneShotPrompt,
+	DreamInboxLaunchInput,
+	DreamInboxLaunchResult,
+	DreamInboxWatcher,
+	DreamInboxWatcherSnapshot,
+	getDefaultDreamInboxArchiveDir,
+	sanitizeArchiveStem,
+} from "./dreamInboxWatcher";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -89,6 +102,14 @@ export interface SlideFlowSettings {
 	agyProjectName: string; // Antigravity project name or ID (default "Obsidian")
 	agyServerAutoStart: boolean; // start `agy remote-control serve` with Obsidian & stop on unload
 	agyServerName: string; // custom instance name (empty = auto `obsidian-<hostname>`)
+	dreamInboxAutoStart: boolean; // start Dream_Inbox Drive Watcher automatically with Obsidian
+	dreamInboxClientId: string; // Google Cloud Desktop OAuth Client ID
+	dreamInboxClientSecret: string; // Google Cloud Desktop OAuth Client Secret
+	dreamInboxRefreshToken: string; // OAuth Refresh Token with full `drive` scope
+	dreamInboxFolderName: string; // Drive folder name (default "Dream_Inbox")
+	dreamInboxFolderId: string; // Cached Drive folder ID (auto-resolved if empty)
+	dreamInboxPollIntervalSec: number; // Polling interval in seconds (default 20)
+	dreamInboxArchiveDir: string; // Off-vault UTF-8 archive directory
 	whisperModel: string;
 	whisperLanguage: string;
 }
@@ -118,6 +139,14 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	agyProjectName: "Obsidian",
 	agyServerAutoStart: true,
 	agyServerName: "",
+	dreamInboxAutoStart: true,
+	dreamInboxClientId: "",
+	dreamInboxClientSecret: "",
+	dreamInboxRefreshToken: "",
+	dreamInboxFolderName: "Dream_Inbox",
+	dreamInboxFolderId: "",
+	dreamInboxPollIntervalSec: 20,
+	dreamInboxArchiveDir: "",
 	whisperModel: "medium",
 	whisperLanguage: "fr",
 };
@@ -156,6 +185,8 @@ export default class SlideFlowPlugin extends Plugin {
 	private voiceService!: VoiceDictationService;
 	private activeJobsTracker!: ActiveJobsTracker;
 	private agyServer!: AgyServerManager;
+	private dreamInboxWatcher!: DreamInboxWatcher;
+	private activeDriveOAuth: ActiveOAuthSession | null = null;
 	private quotaTracker!: QuotaTracker;
 	private knownRunningJobIds: Set<string> = new Set();
 	private unsubJobsForQuotas: (() => void) | null = null;
@@ -199,6 +230,29 @@ export default class SlideFlowPlugin extends Plugin {
 			})
 		);
 
+		this.dreamInboxWatcher = new DreamInboxWatcher({
+			getConfig: () => ({
+				autoStart: this.settings.dreamInboxAutoStart,
+				clientId: this.settings.dreamInboxClientId,
+				clientSecret: this.settings.dreamInboxClientSecret,
+				refreshToken: this.settings.dreamInboxRefreshToken,
+				folderName: this.settings.dreamInboxFolderName || "Dream_Inbox",
+				folderId: this.settings.dreamInboxFolderId || "",
+				pollIntervalSec: this.settings.dreamInboxPollIntervalSec || 20,
+				archiveDir: this.settings.dreamInboxArchiveDir || "",
+			}),
+			onFolderIdResolved: (folderId) => {
+				if (folderId && folderId !== this.settings.dreamInboxFolderId) {
+					this.settings.dreamInboxFolderId = folderId;
+					void this.saveSettings();
+				}
+			},
+			onNotify: (message, durationMs) => {
+				new Notice(message, durationMs ?? 6000);
+			},
+			launchOneShotForInboxDoc: (doc) => this.launchDreamInboxOneShot(doc),
+		});
+
 		this.quotaTracker = new QuotaTracker(() => this.settings.directCliCommand);
 		this.unsubJobsForQuotas = this.activeJobsTracker.subscribe((jobs) => {
 			const currentRunning = new Set<string>();
@@ -228,6 +282,7 @@ export default class SlideFlowPlugin extends Plugin {
 					getServerHomeUrl: () => this.agyServer.getServerHomeUrl(),
 					getConversationUrl: (convId, projId, overrideInst) =>
 						this.agyServer.getConversationUrl(convId, projId, overrideInst),
+					getWatcherSnapshot: () => this.dreamInboxWatcher.getSnapshot(),
 					getQuotaSnapshot: () => this.quotaTracker.getSnapshot(),
 					getJobs: () => this.activeJobsTracker.getCachedJobs(),
 					getFailedBatches: () => this.reviewStore.getFailedBatches(),
@@ -236,6 +291,13 @@ export default class SlideFlowPlugin extends Plugin {
 					onStartServer: () => this.agyServer.start(),
 					onStopServer: () => this.agyServer.stop(),
 					onRestartServer: () => this.agyServer.restart(),
+					onStartWatcher: () => this.dreamInboxWatcher.start(),
+					onPauseWatcher: () => this.dreamInboxWatcher.pause(),
+					onResumeWatcher: () => this.dreamInboxWatcher.resume(),
+					onStopWatcher: () => this.dreamInboxWatcher.stop(),
+					onRestartWatcher: () => this.dreamInboxWatcher.restart(),
+					onPollWatcherNow: () => this.dreamInboxWatcher.pollNow(true),
+					onOpenWatcherSettings: () => this.openPluginSettings(),
 					onRefreshAll: async () => {
 						await this.agyServer.ensureConnected();
 						await this.reviewStore.loadFromDisk();
@@ -255,6 +317,7 @@ export default class SlideFlowPlugin extends Plugin {
 					},
 					onRemoveHistoryJob: (jobId) => this.activeJobsTracker.removeJob(jobId),
 					subscribeServer: (fn) => this.agyServer.subscribe(() => fn()),
+					subscribeWatcher: (fn) => this.dreamInboxWatcher.subscribe(() => fn()),
 					subscribeJobs: (fn) => this.activeJobsTracker.subscribe(() => fn()),
 					subscribeQuotas: (fn) => this.quotaTracker.subscribe(() => fn()),
 				})
@@ -266,6 +329,14 @@ export default class SlideFlowPlugin extends Plugin {
 				void this.agyServer.start();
 			} else if (this.settings.directCliEnabled) {
 				void this.agyServer.getLiveHub();
+			}
+			if (
+				this.settings.dreamInboxAutoStart &&
+				this.settings.dreamInboxClientId.trim() &&
+				this.settings.dreamInboxClientSecret.trim() &&
+				this.settings.dreamInboxRefreshToken.trim()
+			) {
+				this.dreamInboxWatcher.start();
 			}
 			void this.quotaTracker.refresh();
 			void this.reviewStore
@@ -336,12 +407,52 @@ export default class SlideFlowPlugin extends Plugin {
 				void this.copyPendingCommentsExport(true);
 			}
 		});
+
+		this.addCommand({
+			id: "toggle-dream-inbox-watcher",
+			name: "Toggle Dream_Inbox Google Drive watcher (Pause / Resume)",
+			callback: () => {
+				const snap = this.dreamInboxWatcher.getSnapshot();
+				if (!snap.configured) {
+					this.openPluginSettings();
+					new Notice("Configurez Google Drive dans les réglages SlideFlow pour démarrer le Watcher.");
+					return;
+				}
+				if (snap.status === "active" || snap.status === "processing") {
+					this.dreamInboxWatcher.pause();
+					new Notice("Dream_Inbox Watcher mis en pause.");
+				} else if (snap.status === "paused") {
+					this.dreamInboxWatcher.resume();
+					new Notice("Dream_Inbox Watcher repris.");
+				} else {
+					this.dreamInboxWatcher.start();
+					new Notice("Dream_Inbox Watcher démarré.");
+				}
+			},
+		});
+
+		this.addCommand({
+			id: "poll-dream-inbox-now",
+			name: "Check Google Drive Dream_Inbox now",
+			callback: () => {
+				const snap = this.dreamInboxWatcher.getSnapshot();
+				if (!snap.configured) {
+					this.openPluginSettings();
+					new Notice("Configurez Google Drive dans les réglages SlideFlow d'abord.");
+					return;
+				}
+				void this.dreamInboxWatcher.pollNow(true);
+			},
+		});
 	}
 
 	onunload() {
 		this.unloaded = true;
 		this.closePresentation();
 		this.voiceService?.shutdownNow();
+		this.activeDriveOAuth?.cancel();
+		this.activeDriveOAuth = null;
+		this.dreamInboxWatcher?.dispose();
 		this.agyServer?.stop();
 		if (this.unsubJobsForQuotas) {
 			this.unsubJobsForQuotas();
@@ -388,6 +499,112 @@ export default class SlideFlowPlugin extends Plugin {
 		} else {
 			this.agyServer.stop();
 		}
+	}
+
+	public openPluginSettings(): void {
+		const settingManager = (this.app as any).setting;
+		if (settingManager?.open) {
+			settingManager.open();
+			if (settingManager.openTabById) {
+				settingManager.openTabById(this.manifest.id);
+			}
+		}
+	}
+
+	public getDreamInboxWatcherSnapshot(): DreamInboxWatcherSnapshot {
+		return this.dreamInboxWatcher.getSnapshot();
+	}
+
+	public onDreamInboxConfigChanged(): void {
+		this.dreamInboxWatcher?.onConfigChanged();
+	}
+
+	public applyDreamInboxAutoStartToggle(enabled: boolean): void {
+		if (!this.dreamInboxWatcher) return;
+		const snap = this.dreamInboxWatcher.getSnapshot();
+		if (!snap.configured) {
+			this.dreamInboxWatcher.onConfigChanged();
+			return;
+		}
+		if (enabled) {
+			this.dreamInboxWatcher.start();
+		} else {
+			this.dreamInboxWatcher.stop();
+		}
+	}
+
+	public isDreamInboxOAuthPending(): boolean {
+		return this.activeDriveOAuth !== null;
+	}
+
+	public cancelDreamInboxOAuthConnect(): void {
+		if (!this.activeDriveOAuth) return;
+		this.activeDriveOAuth.cancel();
+		this.activeDriveOAuth = null;
+	}
+
+	public async startDreamInboxOAuthConnect(onStateChange?: () => void): Promise<void> {
+		const clientId = this.settings.dreamInboxClientId.trim();
+		const clientSecret = this.settings.dreamInboxClientSecret.trim();
+		if (!clientId || !clientSecret) {
+			new Notice(
+				"SlideFlow : renseignez d'abord Client ID et Client Secret (app Desktop Google Cloud).",
+				7000
+			);
+			return;
+		}
+
+		if (this.activeDriveOAuth) {
+			this.activeDriveOAuth.cancel();
+			this.activeDriveOAuth = null;
+		}
+
+		let session: ActiveOAuthSession;
+		try {
+			session = await startDreamInboxLoopbackOAuth(clientId, clientSecret);
+		} catch (err: any) {
+			new Notice(`SlideFlow OAuth : ${err?.message || String(err)}`, 9000);
+			onStateChange?.();
+			return;
+		}
+
+		this.activeDriveOAuth = session;
+		onStateChange?.();
+		window.open(session.authUrl, "_blank", "noopener,noreferrer");
+		new Notice(
+			"Autorisez Google Drive dans votre navigateur (accès complet au dossier Dream_Inbox)…",
+			8000
+		);
+
+		try {
+			const res = await session.promise;
+			if (this.unloaded) return;
+			this.settings.dreamInboxRefreshToken = res.refreshToken;
+			await this.saveSettings();
+			this.dreamInboxWatcher.onConfigChanged();
+			this.dreamInboxWatcher.start();
+			new Notice(
+				"Google Drive connecté (scope complet) ! Dream_Inbox Watcher actif.",
+				7000
+			);
+		} catch (err: any) {
+			if (!this.unloaded) {
+				new Notice(`SlideFlow OAuth : ${err?.message || String(err)}`, 9000);
+			}
+		} finally {
+			if (this.activeDriveOAuth === session) {
+				this.activeDriveOAuth = null;
+			}
+			onStateChange?.();
+		}
+	}
+
+	public async disconnectDreamInboxOAuth(): Promise<void> {
+		this.cancelDreamInboxOAuthConnect();
+		this.settings.dreamInboxRefreshToken = "";
+		await this.saveSettings();
+		this.dreamInboxWatcher?.onConfigChanged();
+		new Notice("Compte Google Drive déconnecté du Dream_Inbox Watcher.");
 	}
 
 	async loadSettings() {
@@ -1146,8 +1363,6 @@ export default class SlideFlowPlugin extends Plugin {
 	 */
 	private async reconcileOrphanWipBatches(): Promise<number> {
 		const batches = this.reviewStore.getWipBatches();
-		if (batches.length === 0) return 0;
-
 		const trackedJobs = this.activeJobsTracker.getCachedJobs();
 		const jobsById = new Map(trackedJobs.map((j) => [j.id, j]));
 
@@ -1233,6 +1448,66 @@ export default class SlideFlowPlugin extends Plugin {
 			const restoredCount = await this.reviewStore.restoreWipBatchAsFailed(batch.jobId, reason);
 			await this.activeJobsTracker.completeJob(batch.jobId, -1, reason);
 			totalRestored += restoredCount;
+		}
+
+		// Reconcile running Dream_Inbox Hub jobs that survived an Obsidian reload
+		for (const job of trackedJobs) {
+			if (
+				job.source !== "dream_inbox" ||
+				job.status !== "running" ||
+				job.backendMode !== "hub" ||
+				!job.conversationId ||
+				this.liveOwnedJobIds.has(job.id)
+			) {
+				continue;
+			}
+			const liveHub = await this.agyServer.getLiveHub();
+			if (!liveHub) {
+				const ageMs = nowMs - new Date(job.startedAt).getTime();
+				if (ageMs < 30_000) continue;
+				await this.activeJobsTracker.completeJob(
+					job.id,
+					-1,
+					"Conversation Antigravity Hub introuvable après rechargement"
+				);
+				continue;
+			}
+			try {
+				const conv = await getHubConversation(liveHub, job.conversationId);
+				if (conv && (conv.runState === "RUN_STATE_RUNNING" || conv.runState === "RUN_STATE_CANCELLING")) {
+					this.attachHubJobMonitor(
+						job.id,
+						job.conversationId,
+						job.projectId || "",
+						liveHub,
+						"dream_inbox",
+						formatJobNotesLabel(job.notes)
+					);
+					continue;
+				}
+				if (conv && conv.runState === "RUN_STATE_IDLE") {
+					const prog = readHubConversationLiveProgress(job.conversationId);
+					if (prog.terminalState === "canceled" || prog.terminalState === "error") {
+						const reason = prog.errorDetail || "Conversation interrompue dans Antigravity";
+						await this.activeJobsTracker.completeJob(job.id, 1, reason, {
+							conversationId: job.conversationId,
+							projectId: conv.projectId || job.projectId || undefined,
+							instanceId: liveHub.instanceId || job.instanceId || undefined,
+						});
+					} else {
+						await this.activeJobsTracker.completeJob(job.id, 0, null, {
+							conversationId: job.conversationId,
+							projectId: conv.projectId || job.projectId || undefined,
+							instanceId: liveHub.instanceId || job.instanceId || undefined,
+						});
+						totalCompleted += 1;
+					}
+					continue;
+				}
+			} catch {
+				const ageMs = nowMs - new Date(job.startedAt).getTime();
+				if (ageMs < 30_000) continue;
+			}
 		}
 
 		if (totalCompleted > 0) {
@@ -2608,7 +2883,9 @@ export default class SlideFlowPlugin extends Plugin {
 		jobId: string,
 		conversationId: string,
 		expectedProjectId: string,
-		initialHub: AntigravityHubInfo
+		initialHub: AntigravityHubInfo,
+		source: "review" | "dream_inbox" = "review",
+		jobLabel?: string
 	): void {
 		if (this.liveOwnedJobIds.has(jobId)) return;
 		this.liveOwnedJobIds.add(jobId);
@@ -2646,6 +2923,16 @@ export default class SlideFlowPlugin extends Plugin {
 				};
 
 				if (res.exitCode === 0) {
+					if (source === "dream_inbox") {
+						await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+						void this.quotaTracker.refresh();
+						this.refreshAllActiveUI();
+						new Notice(
+							`Dream_Inbox terminé — ${jobLabel || "document traité"}.`,
+							7000
+						);
+						return;
+					}
 					const purged = await this.reviewStore.purgeWipBatch(jobId);
 					await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
 					void this.quotaTracker.refresh();
@@ -2656,6 +2943,16 @@ export default class SlideFlowPlugin extends Plugin {
 					);
 				} else {
 					const reason = res.streamError || `Antigravity Hub exit ${res.exitCode}`;
+					if (source === "dream_inbox") {
+						await this.activeJobsTracker.completeJob(jobId, res.exitCode, reason, finalMeta);
+						void this.quotaTracker.refresh();
+						this.refreshAllActiveUI();
+						new Notice(
+							`SlideFlow Dream_Inbox : échec (${reason}). Archive locale conservée.`,
+							10000
+						);
+						return;
+					}
 					const restored = await this.reviewStore.restoreWipBatchAsFailed(jobId, reason);
 					await this.activeJobsTracker.completeJob(jobId, res.exitCode, reason, finalMeta);
 					void this.quotaTracker.refresh();
@@ -2669,6 +2966,17 @@ export default class SlideFlowPlugin extends Plugin {
 			.catch(async (err: any) => {
 				this.liveOwnedJobIds.delete(jobId);
 				const errMsg = err?.message || String(err);
+				if (source === "dream_inbox") {
+					await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					console.error("[SlideFlow DreamInbox Hub] Monitor failed:", err);
+					new Notice(
+						`SlideFlow Dream_Inbox Hub error: ${errMsg}. Archive locale conservée.`,
+						10000
+					);
+					return;
+				}
 				const restored = await this.reviewStore.restoreWipBatchAsFailed(jobId, errMsg);
 				await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
 				void this.quotaTracker.refresh();
@@ -2679,6 +2987,180 @@ export default class SlideFlowPlugin extends Plugin {
 					10000
 				);
 			});
+	}
+
+	private async launchDreamInboxOneShot(
+		doc: DreamInboxLaunchInput
+	): Promise<DreamInboxLaunchResult> {
+		const cwd = this.reviewStore.getVaultBasePath();
+		const configuredProject = (this.settings.agyProjectName || "Obsidian").trim();
+		const resolvedProj = resolveAgyProjectInfo(configuredProject, cwd);
+
+		// Fail-Fast project guard: never silently launch outside the configured Antigravity project
+		if (!resolvedProj.id) {
+			const available = listAvailableAgyProjects()
+				.map((p) => p.name)
+				.slice(0, 8)
+				.join(", ");
+			throw new Error(
+				`Projet Antigravity « ${configuredProject} » introuvable dans ~/.gemini/config/projects/${
+					available ? ` (disponibles : ${available})` : ""
+				}.`
+			);
+		}
+
+		const fullPrompt = buildDreamInboxOneShotPrompt(doc);
+		const cleanStem = sanitizeArchiveStem(doc.fileName, doc.fileId);
+		const convTitle = `Dream_Inbox · ${cleanStem}`;
+		const jobId = `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+		const startedAt = new Date().toISOString();
+		const modelLabel = extractModelLabelFromCommand(this.settings.directCliCommand);
+
+		// Primary path: launch directly into the running Antigravity Desktop Hub
+		const liveHub = await this.agyServer.getLiveHub();
+		if (liveHub) {
+			const created = await createHubConversation(liveHub, {
+				projectId: resolvedProj.id,
+				title: convTitle,
+				model: modelLabel || null,
+				prompt: fullPrompt,
+				tags: ["slideflow", "dream-inbox"],
+			});
+
+			await this.activeJobsTracker.registerJob({
+				id: jobId,
+				pid: created.hubPid,
+				cli: "Antigravity Hub",
+				model: modelLabel,
+				status: "running",
+				backendMode: "hub",
+				source: "dream_inbox",
+				startedAt,
+				commentCount: 0,
+				notes: [cleanStem],
+				projectName: resolvedProj.name || configuredProject,
+				projectId: created.projectId,
+				conversationId: created.conversationId,
+				instanceId: created.instanceId,
+				liveStep: `📥 Démarré dans ${resolvedProj.name || configuredProject}`,
+			});
+
+			this.attachHubJobMonitor(
+				jobId,
+				created.conversationId,
+				created.projectId,
+				liveHub,
+				"dream_inbox",
+				cleanStem
+			);
+			this.refreshAgySidebarViews();
+			return {
+				jobId,
+				conversationId: created.conversationId,
+			};
+		}
+
+		// Fallback CLI path when Antigravity Desktop App is closed
+		const cliTemplate = this.settings.directCliCommand || DEFAULT_CLI_COMMAND;
+		const cliPayload = templateIncludesOneShot(cliTemplate)
+			? fullPrompt.replace(/^\/one-shot\s*/i, "")
+			: fullPrompt;
+		const parsed = parseCommandTemplate(cliTemplate, cliPayload);
+		const jobsDir = this.activeJobsTracker.ensureJobsLogDir();
+		const fallbackInstanceId = this.agyServer.getSnapshot().instanceId;
+
+		this.liveOwnedJobIds.add(jobId);
+		await this.activeJobsTracker.registerJob({
+			id: jobId,
+			pid: null,
+			cli: parsed.displayName,
+			model: modelLabel,
+			status: "running",
+			backendMode: "cli",
+			source: "dream_inbox",
+			startedAt,
+			commentCount: 0,
+			notes: [cleanStem],
+			logPath: path.join(jobsDir, `${jobId}.log`),
+			agyLogPath: path.join(jobsDir, `${jobId}.agy.log`),
+			projectName: resolvedProj.name || configuredProject || null,
+			projectId: resolvedProj.id || null,
+			instanceId: fallbackInstanceId,
+			liveStep: "📥 Démarrage CLI…",
+		});
+
+		void runCliCommand(cliTemplate, cliPayload, {
+			cwd,
+			jobsDir,
+			jobId,
+			projectName: resolvedProj.id || configuredProject,
+			disablePerTaskRemoteControl:
+				this.settings.agyServerAutoStart || this.agyServer.getSnapshot().status !== "stopped",
+			onSpawn: (pid) => {
+				void this.activeJobsTracker.updateJobPid(jobId, pid);
+			},
+			onConversationId: (conversationId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { conversationId }, true);
+			},
+			onProjectId: (projectId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { projectId }, true);
+			},
+			onRemoteInstanceId: (liveInstanceId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { liveInstanceId }, true);
+			},
+			onStepUpdate: (liveStep) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { liveStep }, false);
+			},
+		})
+			.then(async (res) => {
+				this.liveOwnedJobIds.delete(jobId);
+				const finalMeta = {
+					conversationId: res.conversationId || undefined,
+					projectId: res.projectId || resolvedProj.id || undefined,
+					instanceId: this.agyServer.getSnapshot().instanceId || fallbackInstanceId || undefined,
+					liveInstanceId: res.liveInstanceId || undefined,
+					agyLogPath: res.agyLogPath || undefined,
+				};
+
+				if (res.exitCode === 0) {
+					await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					new Notice(`Dream_Inbox terminé — ${cleanStem}.`, 7000);
+				} else {
+					const rawErr = (res.streamError || res.stderr || res.stdout || "")
+						.trim()
+						.replace(/\s+/g, " ");
+					const detail = rawErr ? rawErr.slice(0, 140) : "";
+					const reason = `exit ${res.exitCode}${detail ? `: ${detail}` : ""}`;
+					await this.activeJobsTracker.completeJob(
+						jobId,
+						res.exitCode,
+						detail || reason,
+						finalMeta
+					);
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					new Notice(
+						`SlideFlow Dream_Inbox : échec CLI (${reason}). Archive locale conservée.`,
+						10000
+					);
+				}
+			})
+			.catch(async (err: any) => {
+				this.liveOwnedJobIds.delete(jobId);
+				const errMsg = err?.message || String(err);
+				await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+				void this.quotaTracker.refresh();
+				this.refreshAllActiveUI();
+				new Notice(
+					`SlideFlow Dream_Inbox CLI error: ${errMsg}. Archive locale conservée.`,
+					10000
+				);
+			});
+
+		this.refreshAgySidebarViews();
+		return { jobId, conversationId: null };
 	}
 
 	private async launchCliSessionBatches(sessions: CliSessionBatch[]): Promise<boolean> {
@@ -3714,6 +4196,173 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 						this.plugin.settings.agyServerName = val.trim();
 						await this.plugin.saveSettings();
 						this.plugin.onAgyServerConfigChanged();
+					})
+			);
+
+		containerEl.createEl("h3", { text: "Dream_Inbox Watcher (Google Drive)" });
+
+		const hasDriveClientCreds = Boolean(
+			this.plugin.settings.dreamInboxClientId.trim() &&
+				this.plugin.settings.dreamInboxClientSecret.trim()
+		);
+		const isDriveConnected = Boolean(this.plugin.settings.dreamInboxRefreshToken.trim());
+		const isOAuthPending = this.plugin.isDreamInboxOAuthPending();
+		const watcherSnap = this.plugin.getDreamInboxWatcherSnapshot();
+
+		let oauthDesc = "";
+		if (isOAuthPending) {
+			oauthDesc = "En attente de validation dans votre navigateur…";
+		} else if (isDriveConnected) {
+			oauthDesc = `Connecté (${watcherSnap.statusDetail}). Scope requis : https://www.googleapis.com/auth/drive.`;
+		} else if (hasDriveClientCreds) {
+			oauthDesc =
+				"Identifiants OAuth prêts — cliquez sur « Connecter Google Drive » (1 clic dans votre navigateur) pour accorder l'accès complet au dossier Dream_Inbox.";
+		} else {
+			oauthDesc =
+				"Renseignez Client ID et Client Secret (application Desktop Google Cloud), puis cliquez sur « Connecter Google Drive ».";
+		}
+
+		const oauthSetting = new Setting(containerEl)
+			.setName("Google Drive account (full drive scope)")
+			.setDesc(oauthDesc);
+
+		if (isOAuthPending) {
+			oauthSetting.addButton((btn) =>
+				btn
+					.setButtonText("Annuler")
+					.setWarning()
+					.onClick(() => {
+						this.plugin.cancelDreamInboxOAuthConnect();
+						this.display();
+					})
+			);
+		} else {
+			oauthSetting.addButton((btn) => {
+				btn.setButtonText(
+					isDriveConnected ? "Reconnecter Google Drive" : "Connecter Google Drive"
+				);
+				if (!isDriveConnected) {
+					btn.setCta();
+				}
+				btn.onClick(() => {
+					void this.plugin.startDreamInboxOAuthConnect(() => this.display());
+				});
+			});
+			if (isDriveConnected) {
+				oauthSetting.addButton((btn) =>
+					btn
+						.setButtonText("Déconnecter")
+						.setWarning()
+						.onClick(async () => {
+							await this.plugin.disconnectDreamInboxOAuth();
+							this.display();
+						})
+				);
+			}
+		}
+
+		new Setting(containerEl)
+			.setName("Auto-start Dream_Inbox Watcher with Obsidian")
+			.setDesc(
+				"Automatically polls Google Drive Dream_Inbox while Obsidian is open (archive hors coffre → corbeille Drive vérifiée → lancement /one-shot dans Antigravity) and stops cleanly when Obsidian closes."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.dreamInboxAutoStart)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxAutoStart = val;
+						await this.plugin.saveSettings();
+						this.plugin.applyDreamInboxAutoStartToggle(val);
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Google OAuth Client ID")
+			.setDesc("Desktop App OAuth 2.0 Client ID from Google Cloud Console (loopback 127.0.0.1).")
+			.addText((text) =>
+				text
+					.setPlaceholder("xxxxx.apps.googleusercontent.com")
+					.setValue(this.plugin.settings.dreamInboxClientId)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxClientId = val.trim();
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Google OAuth Client Secret")
+			.setDesc("Desktop App OAuth 2.0 Client Secret (stored locally in plugin data.json).")
+			.addText((text) => {
+				text.inputEl.type = "password";
+				text
+					.setPlaceholder("GOCSPX-...")
+					.setValue(this.plugin.settings.dreamInboxClientSecret)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxClientSecret = val.trim();
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("Google Drive folder name")
+			.setDesc("Target inbox folder name on Google Drive (default: Dream_Inbox).")
+			.addText((text) =>
+				text
+					.setPlaceholder("Dream_Inbox")
+					.setValue(this.plugin.settings.dreamInboxFolderName)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxFolderName = val.trim() || "Dream_Inbox";
+						this.plugin.settings.dreamInboxFolderId = "";
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Google Drive folder ID (optional cache)")
+			.setDesc("Automatically resolved from the folder name if left empty.")
+			.addText((text) =>
+				text
+					.setPlaceholder("Auto-resolved")
+					.setValue(this.plugin.settings.dreamInboxFolderId)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxFolderId = val.trim();
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		const pollSetting = new Setting(containerEl)
+			.setName("Polling interval (seconds)")
+			.setDesc(
+				`Check Google Drive every ${this.plugin.settings.dreamInboxPollIntervalSec || 20}s while active.`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(15, 60, 5)
+					.setValue(this.plugin.settings.dreamInboxPollIntervalSec || 20)
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxPollIntervalSec = val;
+						pollSetting.setDesc(`Check Google Drive every ${val}s while active.`);
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Local archive directory (off-vault)")
+			.setDesc("UTF-8 archive folder written BEFORE trashing each Google Doc on Drive.")
+			.addText((text) =>
+				text
+					.setPlaceholder(getDefaultDreamInboxArchiveDir())
+					.setValue(this.plugin.settings.dreamInboxArchiveDir)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxArchiveDir = val.trim();
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
 					})
 			);
 

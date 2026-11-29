@@ -28,6 +28,7 @@ export interface SlideFlowCliJob {
 	model: string;
 	status: "running" | "done" | "error";
 	backendMode?: "hub" | "cli";
+	source?: "review" | "dream_inbox";
 	startedAt: string;
 	finishedAt?: string | null;
 	exitCode?: number | null;

@@ -3757,6 +3757,25 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
 }
 
+.sf-agy-dot.is-processing {
+	background: #3b82f6;
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.26);
+	animation: sfAgyPulse 1.3s ease-in-out infinite;
+}
+
+.sf-agy-dot.is-stopped {
+	background: var(--text-faint);
+}
+
+@keyframes sfAgyPulse {
+	0%, 100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.45;
+	}
+}
+
 .sf-agy-icon-group {
 	display: flex;
 	align-items: center;
@@ -3814,6 +3833,28 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 .sf-agy-pill.is-project {
 	color: var(--interactive-accent);
 	border-color: color-mix(in srgb, var(--interactive-accent) 40%, var(--background-modifier-border));
+}
+
+.sf-agy-pill.is-inbox {
+	color: #0f766e;
+	border-color: rgba(15, 118, 110, 0.38);
+	background: rgba(20, 184, 166, 0.08);
+}
+
+.theme-dark .sf-agy-pill.is-inbox {
+	color: #5eead4;
+	border-color: rgba(94, 234, 212, 0.34);
+	background: rgba(20, 184, 166, 0.14);
+}
+
+.sf-agy-watcher-card {
+	gap: 7px;
+}
+
+.sf-agy-watcher-last {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .sf-agy-pill.is-error {
