@@ -455,6 +455,7 @@ body.is-dynamic-slides-active {
 }
 
 .dynamic-slides-content {
+	--embed-max-height: none;
 	width: 100%;
 	max-width: min(calc(920px * max(var(--dynamic-slides-zoom, 1), 0.7)), calc(100vw - 80px));
 	max-height: calc(100vh - 120px);
@@ -471,6 +472,31 @@ body.is-dynamic-slides-active {
 	-webkit-user-select: text !important;
 	cursor: text;
 	transition: max-width 0.25s cubic-bezier(0.16, 1, 0.3, 1), font-size 0.25s cubic-bezier(0.16, 1, 0.3, 1), padding 0.25s cubic-bezier(0.16, 1, 0.3, 1), margin 0.3s ease;
+}
+
+/* SlideFlow v2.18.1 — Uncap transcluded Markdown embeds (![[Note#Section]]) so long embeds
+   (e.g. 250+ message transcripts/logs) expand naturally inside the slide scroll container instead
+   of clipping at Obsidian's core --embed-max-height (4000px) inner scroll trap. */
+.dynamic-slides-content .internal-embed.markdown-embed,
+.dynamic-slides-content .markdown-embed {
+	height: auto !important;
+	max-height: none !important;
+	overflow: visible !important;
+}
+
+.dynamic-slides-content .markdown-embed > .markdown-embed-content,
+.dynamic-slides-content .inline-embed > .markdown-embed-content {
+	height: auto !important;
+	max-height: none !important;
+	overflow: visible !important;
+}
+
+.dynamic-slides-content .markdown-embed .markdown-preview-view,
+.dynamic-slides-content .markdown-embed .markdown-preview-sizer {
+	height: auto !important;
+	max-height: none !important;
+	min-height: 0 !important;
+	overflow: visible !important;
 }
 
 /* Override Obsidian's global body { user-select: none } so users can highlight text freely,
