@@ -66,6 +66,7 @@ export interface HubMonitorOptions {
 	onHubUpdated?: (hub: AntigravityHubInfo) => void;
 	pollIntervalMs?: number;
 	isStopped?: () => boolean;
+	shouldStayAliveWhileIdle?: () => boolean;
 }
 
 export interface HubMonitorResult {
@@ -663,11 +664,7 @@ export async function monitorHubConversation(
 
 		if (conv.runState === "RUN_STATE_IDLE") {
 			idleConfirmCount++;
-			// If transcript hasn't flushed yet on the very first instant after creation, wait 1 extra tick
-			if (!progress.hasAgentResponse && idleConfirmCount < 2) {
-				continue;
-			}
-
+			// Fail-Fast on explicit cancel/error even while an Orchestrator lock may still exist
 			if (progress.terminalState === "canceled" || progress.terminalState === "error") {
 				return {
 					exitCode: 1,
@@ -676,6 +673,17 @@ export async function monitorHubConversation(
 					instanceId: currentHub.instanceId,
 					streamError: progress.errorDetail || "Conversation interrompue dans Antigravity",
 				};
+			}
+
+			// Reactive Orchestrator waiting on background sentinel / subagents stays alive across idle gaps
+			if (options.shouldStayAliveWhileIdle?.()) {
+				idleConfirmCount = 0;
+				continue;
+			}
+
+			// If transcript hasn't flushed yet on the very first instant after creation, wait 1 extra tick
+			if (!progress.hasAgentResponse && idleConfirmCount < 2) {
+				continue;
 			}
 
 			return {

@@ -13,6 +13,8 @@ import { App, TFile } from "obsidian";
 import * as fs from "fs";
 import * as path from "path";
 import { GENERAL_NOTE_PATH } from "./reviewStore";
+import { isPidAlive } from "./dreamInboxQueue";
+export { isPidAlive };
 
 export const ACTIVE_JOBS_FILE_PATH = "_agents/slideflow_active_jobs.json";
 export const JOBS_BLOCK_START = "<!-- SLIDEFLOW_AGY_JOBS_START -->";
@@ -43,24 +45,13 @@ export interface SlideFlowCliJob {
 	instanceId?: string | null;
 	liveInstanceId?: string | null;
 	liveStep?: string | null;
+	orchestratorId?: string | null;
+	queuedDocCount?: number;
 }
 
 interface ActiveJobsPayload {
 	version: number;
 	jobs: SlideFlowCliJob[];
-}
-
-export function isPidAlive(pid: number | null | undefined): boolean {
-	if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err: any) {
-		if (err && err.code === "EPERM") {
-			return true;
-		}
-		return false;
-	}
 }
 
 export function extractModelLabelFromCommand(template: string): string {

@@ -315,6 +315,18 @@ export class AgySidebarView extends ItemView {
 		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
 		metaRow.createSpan({ cls: "sf-agy-pill is-inbox", text: `📥 ${snap.folderName}` });
 		metaRow.createSpan({ cls: "sf-agy-pill", text: `${snap.pollIntervalSec}s` });
+		if (snap.orchestratorActive) {
+			metaRow.createSpan({
+				cls: "sf-agy-pill is-project",
+				text: `🤖 Orchestrateur${snap.orchestratorDispatchedCount > 0 ? ` · ${snap.orchestratorDispatchedCount}` : ""}`,
+			});
+		}
+		if (snap.pendingQueueCount > 0) {
+			metaRow.createSpan({
+				cls: "sf-agy-pill is-inbox",
+				text: `${snap.pendingQueueCount} en file`,
+			});
+		}
 		if (snap.lastPollAt) {
 			metaRow.createSpan({
 				cls: "sf-agy-meta-muted",
@@ -612,9 +624,12 @@ export class AgySidebarView extends ItemView {
 			});
 
 			const meta = card.createDiv({ cls: "sf-agy-meta-row" });
+			const inboxLabel = job.orchestratorId
+				? `📥 Orchestrateur${job.queuedDocCount && job.queuedDocCount > 1 ? ` · ${job.queuedDocCount} docs` : ""}`
+				: "📥 Dream_Inbox";
 			meta.createSpan({
 				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
-				text: job.source === "dream_inbox" ? "📥 Dream_Inbox" : `${job.commentCount} comm.`,
+				text: job.source === "dream_inbox" ? inboxLabel : `${job.commentCount} comm.`,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });
@@ -868,9 +883,12 @@ export class AgySidebarView extends ItemView {
 			});
 
 			const meta = card.createDiv({ cls: "sf-agy-meta-row" });
+			const inboxLabel = job.orchestratorId
+				? `📥 Orchestrateur${job.queuedDocCount && job.queuedDocCount > 1 ? ` · ${job.queuedDocCount} docs` : ""}`
+				: "📥 Dream_Inbox";
 			meta.createSpan({
 				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
-				text: job.source === "dream_inbox" ? "📥 Dream_Inbox" : `${job.commentCount} comm.`,
+				text: job.source === "dream_inbox" ? inboxLabel : `${job.commentCount} comm.`,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });

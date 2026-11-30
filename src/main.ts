@@ -83,14 +83,22 @@ import {
 	startDreamInboxLoopbackOAuth,
 } from "./dreamInboxDriveClient";
 import {
-	buildDreamInboxOneShotPrompt,
-	DreamInboxLaunchInput,
-	DreamInboxLaunchResult,
+	DreamInboxOrchestratorLaunchInput,
+	DreamInboxOrchestratorLaunchResult,
 	DreamInboxWatcher,
 	DreamInboxWatcherSnapshot,
 	getDefaultDreamInboxArchiveDir,
+	resolveDreamInboxArchiveDir,
 	sanitizeArchiveStem,
 } from "./dreamInboxWatcher";
+import {
+	buildDreamInboxOrchestratorPrompt,
+	DREAM_INBOX_ORCHESTRATOR_MODEL,
+	ensureDreamInboxSentinelScript,
+	getDreamInboxQueuePath,
+	isOrchestratorExpectingWakeup,
+	updateActiveOrchestratorMetadata,
+} from "./dreamInboxQueue";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -250,8 +258,47 @@ export default class SlideFlowPlugin extends Plugin {
 			onNotify: (message, durationMs) => {
 				new Notice(message, durationMs ?? 6000);
 			},
-			launchOneShotForInboxDoc: (doc) => this.launchDreamInboxOneShot(doc),
+			isHubConversationRunning: async (conversationId) => {
+				const liveHub = await this.agyServer.getLiveHub();
+				if (!liveHub) return false;
+				try {
+					const conv = await getHubConversation(liveHub, conversationId);
+					if (!conv) return false;
+					if (conv.runState === "RUN_STATE_RUNNING" || conv.runState === "RUN_STATE_CANCELLING") {
+						return true;
+					}
+					return false;
+				} catch {
+					return false;
+				}
+			},
+			onDocumentsQueuedForActiveOrchestrator: async (orchestrator, newlyEnqueued) => {
+				if (!orchestrator.jobId || newlyEnqueued.length === 0) return;
+				const currentJobs = this.activeJobsTracker.getCachedJobs();
+				const existingJob = currentJobs.find((j) => j.id === orchestrator.jobId);
+				const newStems = newlyEnqueued.map((d) => sanitizeArchiveStem(d.fileName, d.fileId));
+				const mergedNotes = Array.from(
+					new Set([...(existingJob?.notes || []), ...newStems])
+				);
+				await this.activeJobsTracker.updateJobMetadata(
+					orchestrator.jobId,
+					{
+						notes: mergedNotes,
+						queuedDocCount: mergedNotes.length,
+						liveStep: `📥 +${newlyEnqueued.length} doc en file (réveil sentinelle < 2s)`,
+					},
+					true
+				);
+				this.refreshAgySidebarViews();
+			},
+			launchDreamInboxOrchestrator: (input) => this.launchDreamInboxOrchestrator(input),
 		});
+
+		try {
+			ensureDreamInboxSentinelScript(this.getPluginDirAbsPath());
+		} catch (err) {
+			console.warn("[SlideFlow] Failed materializing dream_inbox_sentinel.py on load:", err);
+		}
 
 		this.quotaTracker = new QuotaTracker(() => this.settings.directCliCommand);
 		this.unsubJobsForQuotas = this.activeJobsTracker.subscribe((jobs) => {
@@ -1451,6 +1498,7 @@ export default class SlideFlowPlugin extends Plugin {
 		}
 
 		// Reconcile running Dream_Inbox Hub jobs that survived an Obsidian reload
+		const archiveDir = resolveDreamInboxArchiveDir(this.settings.dreamInboxArchiveDir);
 		for (const job of trackedJobs) {
 			if (
 				job.source !== "dream_inbox" ||
@@ -1465,15 +1513,21 @@ export default class SlideFlowPlugin extends Plugin {
 			if (!liveHub) {
 				const ageMs = nowMs - new Date(job.startedAt).getTime();
 				if (ageMs < 30_000) continue;
-				await this.activeJobsTracker.completeJob(
-					job.id,
-					-1,
-					"Conversation Antigravity Hub introuvable après rechargement"
-				);
+				if (job.orchestratorId && isOrchestratorExpectingWakeup(archiveDir, job.orchestratorId)) {
+					continue;
+				}
+				const reason = "Conversation Antigravity Hub introuvable après rechargement";
+				await this.activeJobsTracker.completeJob(job.id, -1, reason);
+				if (job.orchestratorId) {
+					await this.dreamInboxWatcher.onOrchestratorFinished(job.orchestratorId, -1, reason);
+				}
 				continue;
 			}
 			try {
 				const conv = await getHubConversation(liveHub, job.conversationId);
+				const expectingWakeup = Boolean(
+					job.orchestratorId && isOrchestratorExpectingWakeup(archiveDir, job.orchestratorId)
+				);
 				if (conv && (conv.runState === "RUN_STATE_RUNNING" || conv.runState === "RUN_STATE_CANCELLING")) {
 					this.attachHubJobMonitor(
 						job.id,
@@ -1481,7 +1535,8 @@ export default class SlideFlowPlugin extends Plugin {
 						job.projectId || "",
 						liveHub,
 						"dream_inbox",
-						formatJobNotesLabel(job.notes)
+						formatJobNotesLabel(job.notes),
+						job.orchestratorId || undefined
 					);
 					continue;
 				}
@@ -1494,12 +1549,29 @@ export default class SlideFlowPlugin extends Plugin {
 							projectId: conv.projectId || job.projectId || undefined,
 							instanceId: liveHub.instanceId || job.instanceId || undefined,
 						});
+						if (job.orchestratorId) {
+							await this.dreamInboxWatcher.onOrchestratorFinished(job.orchestratorId, 1, reason);
+						}
+					} else if (expectingWakeup) {
+						// Active Orchestrator waiting on background sentinel / subagents after reload
+						this.attachHubJobMonitor(
+							job.id,
+							job.conversationId,
+							job.projectId || "",
+							liveHub,
+							"dream_inbox",
+							formatJobNotesLabel(job.notes),
+							job.orchestratorId || undefined
+						);
 					} else {
 						await this.activeJobsTracker.completeJob(job.id, 0, null, {
 							conversationId: job.conversationId,
 							projectId: conv.projectId || job.projectId || undefined,
 							instanceId: liveHub.instanceId || job.instanceId || undefined,
 						});
+						if (job.orchestratorId) {
+							await this.dreamInboxWatcher.onOrchestratorFinished(job.orchestratorId, 0, null);
+						}
 						totalCompleted += 1;
 					}
 					continue;
@@ -2879,22 +2951,35 @@ export default class SlideFlowPlugin extends Plugin {
 		}
 	}
 
+	private getPluginDirAbsPath(): string {
+		const pluginDirRel = this.manifest.dir || `.obsidian/plugins/${this.manifest.id}`;
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		return path.resolve(path.join(vaultBase, ...pluginDirRel.replace(/\\/g, "/").split("/")));
+	}
+
 	private attachHubJobMonitor(
 		jobId: string,
 		conversationId: string,
 		expectedProjectId: string,
 		initialHub: AntigravityHubInfo,
 		source: "review" | "dream_inbox" = "review",
-		jobLabel?: string
+		jobLabel?: string,
+		orchestratorId?: string
 	): void {
 		if (this.liveOwnedJobIds.has(jobId)) return;
 		this.liveOwnedJobIds.add(jobId);
+
+		const archiveDir = resolveDreamInboxArchiveDir(this.settings.dreamInboxArchiveDir);
 
 		void monitorHubConversation({
 			conversationId,
 			expectedProjectId,
 			initialHub,
 			isStopped: () => this.unloaded,
+			shouldStayAliveWhileIdle:
+				source === "dream_inbox" && orchestratorId
+					? () => isOrchestratorExpectingWakeup(archiveDir, orchestratorId)
+					: undefined,
 			onStepUpdate: (liveStep) => {
 				if (this.unloaded) return;
 				void this.activeJobsTracker.updateJobMetadata(jobId, { liveStep }, false);
@@ -2925,10 +3010,13 @@ export default class SlideFlowPlugin extends Plugin {
 				if (res.exitCode === 0) {
 					if (source === "dream_inbox") {
 						await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+						if (orchestratorId) {
+							await this.dreamInboxWatcher.onOrchestratorFinished(orchestratorId, 0, null);
+						}
 						void this.quotaTracker.refresh();
 						this.refreshAllActiveUI();
 						new Notice(
-							`Dream_Inbox terminé — ${jobLabel || "document traité"}.`,
+							`Dream_Inbox Orchestrateur terminé — ${jobLabel || "session traitée"}.`,
 							7000
 						);
 						return;
@@ -2945,10 +3033,17 @@ export default class SlideFlowPlugin extends Plugin {
 					const reason = res.streamError || `Antigravity Hub exit ${res.exitCode}`;
 					if (source === "dream_inbox") {
 						await this.activeJobsTracker.completeJob(jobId, res.exitCode, reason, finalMeta);
+						if (orchestratorId) {
+							await this.dreamInboxWatcher.onOrchestratorFinished(
+								orchestratorId,
+								res.exitCode,
+								reason
+							);
+						}
 						void this.quotaTracker.refresh();
 						this.refreshAllActiveUI();
 						new Notice(
-							`SlideFlow Dream_Inbox : échec (${reason}). Archive locale conservée.`,
+							`SlideFlow Dream_Inbox : échec (${reason}). Archives locales conservées.`,
 							10000
 						);
 						return;
@@ -2968,11 +3063,14 @@ export default class SlideFlowPlugin extends Plugin {
 				const errMsg = err?.message || String(err);
 				if (source === "dream_inbox") {
 					await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+					if (orchestratorId) {
+						await this.dreamInboxWatcher.onOrchestratorFinished(orchestratorId, -1, errMsg);
+					}
 					void this.quotaTracker.refresh();
 					this.refreshAllActiveUI();
 					console.error("[SlideFlow DreamInbox Hub] Monitor failed:", err);
 					new Notice(
-						`SlideFlow Dream_Inbox Hub error: ${errMsg}. Archive locale conservée.`,
+						`SlideFlow Dream_Inbox Hub error: ${errMsg}. Archives locales conservées.`,
 						10000
 					);
 					return;
@@ -2989,9 +3087,9 @@ export default class SlideFlowPlugin extends Plugin {
 			});
 	}
 
-	private async launchDreamInboxOneShot(
-		doc: DreamInboxLaunchInput
-	): Promise<DreamInboxLaunchResult> {
+	private async launchDreamInboxOrchestrator(
+		input: DreamInboxOrchestratorLaunchInput
+	): Promise<DreamInboxOrchestratorLaunchResult> {
 		const cwd = this.reviewStore.getVaultBasePath();
 		const configuredProject = (this.settings.agyProjectName || "Obsidian").trim();
 		const resolvedProj = resolveAgyProjectInfo(configuredProject, cwd);
@@ -3009,12 +3107,20 @@ export default class SlideFlowPlugin extends Plugin {
 			);
 		}
 
-		const fullPrompt = buildDreamInboxOneShotPrompt(doc);
-		const cleanStem = sanitizeArchiveStem(doc.fileName, doc.fileId);
-		const convTitle = `Dream_Inbox · ${cleanStem}`;
-		const jobId = `inbox_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+		const sentinelScriptPath = ensureDreamInboxSentinelScript(this.getPluginDirAbsPath());
+		const queuePath = getDreamInboxQueuePath(input.archiveDir);
+		const fullPrompt = buildDreamInboxOrchestratorPrompt({
+			orchestratorId: input.orchestratorId,
+			queuePath,
+			sentinelScriptPath,
+			initialDocs: input.docs,
+		});
+
+		const noteStems = input.docs.map((d) => sanitizeArchiveStem(d.fileName, d.fileId));
+		const convTitle = `📥 Dream_Inbox · Orchestrateur`;
+		const jobId = input.jobId;
 		const startedAt = new Date().toISOString();
-		const modelLabel = extractModelLabelFromCommand(this.settings.directCliCommand);
+		const modelLabel = DREAM_INBOX_ORCHESTRATOR_MODEL;
 
 		// Primary path: launch directly into the running Antigravity Desktop Hub
 		const liveHub = await this.agyServer.getLiveHub();
@@ -3022,9 +3128,15 @@ export default class SlideFlowPlugin extends Plugin {
 			const created = await createHubConversation(liveHub, {
 				projectId: resolvedProj.id,
 				title: convTitle,
-				model: modelLabel || null,
+				model: modelLabel,
 				prompt: fullPrompt,
-				tags: ["slideflow", "dream-inbox"],
+				tags: ["slideflow", "dream-inbox", "orchestrator"],
+			});
+
+			updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
+				conversationId: created.conversationId,
+				backendMode: "hub",
+				jobId,
 			});
 
 			await this.activeJobsTracker.registerJob({
@@ -3035,14 +3147,16 @@ export default class SlideFlowPlugin extends Plugin {
 				status: "running",
 				backendMode: "hub",
 				source: "dream_inbox",
+				orchestratorId: input.orchestratorId,
+				queuedDocCount: noteStems.length,
 				startedAt,
 				commentCount: 0,
-				notes: [cleanStem],
+				notes: noteStems,
 				projectName: resolvedProj.name || configuredProject,
 				projectId: created.projectId,
 				conversationId: created.conversationId,
 				instanceId: created.instanceId,
-				liveStep: `📥 Démarré dans ${resolvedProj.name || configuredProject}`,
+				liveStep: `🤖 Orchestrateur démarré (${noteStems.length} doc${noteStems.length > 1 ? "s" : ""})`,
 			});
 
 			this.attachHubJobMonitor(
@@ -3051,23 +3165,27 @@ export default class SlideFlowPlugin extends Plugin {
 				created.projectId,
 				liveHub,
 				"dream_inbox",
-				cleanStem
+				formatJobNotesLabel(noteStems),
+				input.orchestratorId
 			);
 			this.refreshAgySidebarViews();
 			return {
 				jobId,
 				conversationId: created.conversationId,
+				backendMode: "hub",
 			};
 		}
 
-		// Fallback CLI path when Antigravity Desktop App is closed
-		const cliTemplate = this.settings.directCliCommand || DEFAULT_CLI_COMMAND;
-		const cliPayload = templateIncludesOneShot(cliTemplate)
-			? fullPrompt.replace(/^\/one-shot\s*/i, "")
-			: fullPrompt;
-		const parsed = parseCommandTemplate(cliTemplate, cliPayload);
+		// Fallback CLI path when Antigravity Desktop App is closed (clean template without forced /one-shot prefix)
+		const cliTemplate = `agy --model "${modelLabel}" -p "{{COMMENTS}}"`;
+		const parsed = parseCommandTemplate(cliTemplate, fullPrompt);
 		const jobsDir = this.activeJobsTracker.ensureJobsLogDir();
 		const fallbackInstanceId = this.agyServer.getSnapshot().instanceId;
+
+		updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
+			backendMode: "cli",
+			jobId,
+		});
 
 		this.liveOwnedJobIds.add(jobId);
 		await this.activeJobsTracker.registerJob({
@@ -3078,18 +3196,20 @@ export default class SlideFlowPlugin extends Plugin {
 			status: "running",
 			backendMode: "cli",
 			source: "dream_inbox",
+			orchestratorId: input.orchestratorId,
+			queuedDocCount: noteStems.length,
 			startedAt,
 			commentCount: 0,
-			notes: [cleanStem],
+			notes: noteStems,
 			logPath: path.join(jobsDir, `${jobId}.log`),
 			agyLogPath: path.join(jobsDir, `${jobId}.agy.log`),
 			projectName: resolvedProj.name || configuredProject || null,
 			projectId: resolvedProj.id || null,
 			instanceId: fallbackInstanceId,
-			liveStep: "📥 Démarrage CLI…",
+			liveStep: "🤖 Démarrage Orchestrateur CLI…",
 		});
 
-		void runCliCommand(cliTemplate, cliPayload, {
+		void runCliCommand(cliTemplate, fullPrompt, {
 			cwd,
 			jobsDir,
 			jobId,
@@ -3098,9 +3218,17 @@ export default class SlideFlowPlugin extends Plugin {
 				this.settings.agyServerAutoStart || this.agyServer.getSnapshot().status !== "stopped",
 			onSpawn: (pid) => {
 				void this.activeJobsTracker.updateJobPid(jobId, pid);
+				if (pid) {
+					updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
+						cliPid: pid,
+					});
+				}
 			},
 			onConversationId: (conversationId) => {
 				void this.activeJobsTracker.updateJobMetadata(jobId, { conversationId }, true);
+				updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
+					conversationId,
+				});
 			},
 			onProjectId: (projectId) => {
 				void this.activeJobsTracker.updateJobMetadata(jobId, { projectId }, true);
@@ -3124,9 +3252,13 @@ export default class SlideFlowPlugin extends Plugin {
 
 				if (res.exitCode === 0) {
 					await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+					await this.dreamInboxWatcher.onOrchestratorFinished(input.orchestratorId, 0, null);
 					void this.quotaTracker.refresh();
 					this.refreshAllActiveUI();
-					new Notice(`Dream_Inbox terminé — ${cleanStem}.`, 7000);
+					new Notice(
+						`Dream_Inbox Orchestrateur terminé — ${formatJobNotesLabel(noteStems)}.`,
+						7000
+					);
 				} else {
 					const rawErr = (res.streamError || res.stderr || res.stdout || "")
 						.trim()
@@ -3139,10 +3271,15 @@ export default class SlideFlowPlugin extends Plugin {
 						detail || reason,
 						finalMeta
 					);
+					await this.dreamInboxWatcher.onOrchestratorFinished(
+						input.orchestratorId,
+						res.exitCode,
+						detail || reason
+					);
 					void this.quotaTracker.refresh();
 					this.refreshAllActiveUI();
 					new Notice(
-						`SlideFlow Dream_Inbox : échec CLI (${reason}). Archive locale conservée.`,
+						`SlideFlow Dream_Inbox : échec CLI (${reason}). Archives locales conservées.`,
 						10000
 					);
 				}
@@ -3151,16 +3288,17 @@ export default class SlideFlowPlugin extends Plugin {
 				this.liveOwnedJobIds.delete(jobId);
 				const errMsg = err?.message || String(err);
 				await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+				await this.dreamInboxWatcher.onOrchestratorFinished(input.orchestratorId, -1, errMsg);
 				void this.quotaTracker.refresh();
 				this.refreshAllActiveUI();
 				new Notice(
-					`SlideFlow Dream_Inbox CLI error: ${errMsg}. Archive locale conservée.`,
+					`SlideFlow Dream_Inbox CLI error: ${errMsg}. Archives locales conservées.`,
 					10000
 				);
 			});
 
 		this.refreshAgySidebarViews();
-		return { jobId, conversationId: null };
+		return { jobId, conversationId: null, backendMode: "cli" };
 	}
 
 	private async launchCliSessionBatches(sessions: CliSessionBatch[]): Promise<boolean> {
@@ -4264,7 +4402,7 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Auto-start Dream_Inbox Watcher with Obsidian")
 			.setDesc(
-				"Automatically polls Google Drive Dream_Inbox while Obsidian is open (archive hors coffre → corbeille Drive vérifiée → lancement /one-shot dans Antigravity) and stops cleanly when Obsidian closes."
+				"Automatically polls Google Drive Dream_Inbox while Obsidian is open (archive hors coffre → corbeille Drive vérifiée → file locale → Orchestrateur unique à la demande avec sous-agents par projet) and stops cleanly when Obsidian closes."
 			)
 			.addToggle((toggle) =>
 				toggle

@@ -1,13 +1,21 @@
 /**
- * dreamInboxWatcher.ts — Stateful, Obsidian-lifecycle Google Drive `Dream_Inbox` Watcher for SlideFlow.
+ * dreamInboxWatcher.ts — Stateful, Obsidian-lifecycle Google Drive `Dream_Inbox` Watcher
+ * implementing Architecture C (validated 2026-11-30):
  *
- * Safe transactional sequence per detected file (zero duplicate execution):
- *   1. Download / export text from Google Drive and save an off-vault UTF-8 archive copy on disk
- *      (verifying non-empty write).
- *   2. Move the file to Google Drive trash and verify `trashed === true` BEFORE launching the agent
- *      (prevents re-runs on crash and prevents daily `/dream` from double-processing).
- *   3. Launch a native `/one-shot` conversation inside the primary Antigravity Desktop Hub
- *      (exact same pipeline & AGY Sidebar "En cours" tracking as SlideFlow review comments).
+ *   1. Zero debounce: poll Google Drive and for each file:
+ *      a) Download / export UTF-8 text and write verified off-vault archive on disk.
+ *      b) Move to Google Drive trash and verify `trashed === true` (+ sync local registry).
+ *      c) Enqueue as `pending` in `<archiveDir>/_dream_inbox_queue.json` (off-vault).
+ *   2. Strictly on-demand Orchestrator (zero idle Orchestrator):
+ *      - Only when >= 1 `pending` document exists in the local queue (new arrival OR pending
+ *        at startup/wake/post-shutdown):
+ *      - If an Orchestrator is ALREADY alive (sentinel PID alive or Hub conversation running),
+ *        do NOT spawn a new conversation: the background sentinel wakes the active Orchestrator
+ *        in < 2s.
+ *      - Otherwise, claim all currently `pending` documents atomically and launch ONE single
+ *        root Orchestrator (`Gemini 4 Neon (XHigh)`) that delegates each project to its own
+ *        `self` subagent without reformulating Henri's directives.
+ *   3. 100% independent from manual SlideFlow reviews (`Ctrl+Enter`).
  */
 
 import * as fs from "fs";
@@ -18,6 +26,16 @@ import {
 	DreamInboxDriveClient,
 	DriveInboxFile,
 } from "./dreamInboxDriveClient";
+import {
+	ActiveOrchestratorRecord,
+	claimPendingForNewOrchestrator,
+	DreamInboxQueueItem,
+	enqueueDreamInboxDocument,
+	finalizeOrchestratorInQueue,
+	isOrchestratorRecordExpectingWakeup,
+	readDreamInboxQueueSnapshot,
+	rollbackOrchestratorLaunch,
+} from "./dreamInboxQueue";
 
 export type DreamInboxWatcherStatus =
 	| "unconfigured"
@@ -34,7 +52,7 @@ export interface DreamInboxProcessedRecord {
 	conversationId: string | null;
 	jobId: string | null;
 	processedAt: string;
-	status: "launched" | "error";
+	status: "launched" | "queued" | "error";
 	error?: string | null;
 }
 
@@ -50,6 +68,9 @@ export interface DreamInboxWatcherSnapshot {
 	lastError: string | null;
 	currentFileName: string | null;
 	processedCount: number;
+	pendingQueueCount: number;
+	orchestratorActive: boolean;
+	orchestratorDispatchedCount: number;
 	recentProcessed: DreamInboxProcessedRecord[];
 }
 
@@ -64,26 +85,31 @@ export interface DreamInboxWatcherConfig {
 	archiveDir: string;
 }
 
-export interface DreamInboxLaunchInput {
-	fileId: string;
-	fileName: string;
-	archivedPath: string;
-	content: string;
-	modifiedTime: string;
+export interface DreamInboxOrchestratorLaunchInput {
+	orchestratorId: string;
+	jobId: string;
+	archiveDir: string;
+	docs: DreamInboxQueueItem[];
 }
 
-export interface DreamInboxLaunchResult {
+export interface DreamInboxOrchestratorLaunchResult {
 	jobId: string;
 	conversationId: string | null;
+	backendMode: "hub" | "cli";
 }
 
 export interface DreamInboxWatcherCallbacks {
 	getConfig: () => DreamInboxWatcherConfig;
 	onFolderIdResolved?: (folderId: string) => void;
 	onNotify?: (message: string, durationMs?: number) => void;
-	launchOneShotForInboxDoc: (
-		doc: DreamInboxLaunchInput
-	) => Promise<DreamInboxLaunchResult>;
+	isHubConversationRunning?: (conversationId: string) => Promise<boolean>;
+	onDocumentsQueuedForActiveOrchestrator?: (
+		orchestrator: ActiveOrchestratorRecord,
+		newlyEnqueued: DreamInboxQueueItem[]
+	) => Promise<void> | void;
+	launchDreamInboxOrchestrator: (
+		input: DreamInboxOrchestratorLaunchInput
+	) => Promise<DreamInboxOrchestratorLaunchResult>;
 }
 
 const MAX_RECENT_PROCESSED = 5;
@@ -196,25 +222,6 @@ function recordProcessedInLocalRegistry(
 	}
 }
 
-export function buildDreamInboxOneShotPrompt(doc: DreamInboxLaunchInput): string {
-	const safeName = (doc.fileName || "Document Dream_Inbox").replace(/"/g, "'");
-	const safePath = (doc.archivedPath || "").replace(/"/g, "'");
-	return [
-		"/one-shot",
-		"",
-		"Nouveau document déposé dans Dream_Inbox (Google Drive) — déjà archivé localement hors coffre et déplacé dans la corbeille Google Drive par le Watcher SlideFlow (aucune action Drive requise).",
-		"",
-		`- Document d'origine : ${safeName} (ID Drive : ${doc.fileId})`,
-		`- Archive locale exacte : ${doc.archivedPath}`,
-		"",
-		"Traite et implémente intégralement les demandes ci-dessous en autonomie (/one-shot), mets à jour les Notes Maîtresses Obsidian concernées (en conservant les citations verbatim exactes d'Henri avec l'archive locale comme source primaire) et actualise project-memory si applicable.",
-		"",
-		`<dream_inbox_document filename="${safeName}" drive_id="${doc.fileId}" archive_path="${safePath}">`,
-		doc.content,
-		"</dream_inbox_document>",
-	].join("\n");
-}
-
 export class DreamInboxWatcher {
 	private callbacks: DreamInboxWatcherCallbacks;
 	private driveClient: DreamInboxDriveClient;
@@ -230,6 +237,7 @@ export class DreamInboxWatcher {
 
 	private pollTimer: ReturnType<typeof setTimeout> | null = null;
 	private pollInProgress: boolean = false;
+	private orchestratorEnsurePromise: Promise<void> | null = null;
 	private inFlightFileIds: Set<string> = new Set();
 	private consecutiveErrors: number = 0;
 	private disposed: boolean = false;
@@ -269,8 +277,28 @@ export class DreamInboxWatcher {
 		};
 	}
 
+	public getArchiveDir(): string {
+		return resolveDreamInboxArchiveDir(this.callbacks.getConfig().archiveDir);
+	}
+
 	public getSnapshot(): DreamInboxWatcherSnapshot {
 		const cfg = this.callbacks.getConfig();
+		const archiveDir = resolveDreamInboxArchiveDir(cfg.archiveDir);
+		let pendingQueueCount = 0;
+		let orchestratorActive = false;
+		let orchestratorDispatchedCount = 0;
+
+		try {
+			const q = readDreamInboxQueueSnapshot(archiveDir);
+			pendingQueueCount = q.items.filter((it) => it.status === "pending").length;
+			if (q.activeOrchestrator && isOrchestratorRecordExpectingWakeup(q.activeOrchestrator)) {
+				orchestratorActive = true;
+				orchestratorDispatchedCount = q.activeOrchestrator.dispatchedCount || 0;
+			}
+		} catch {
+			// non-fatal UI snapshot read
+		}
+
 		return {
 			status: this.status,
 			statusDetail: this.statusDetail,
@@ -278,11 +306,14 @@ export class DreamInboxWatcher {
 			folderName: (cfg.folderName || "Dream_Inbox").trim(),
 			folderId: this.driveClient.getCachedFolderId() || cfg.folderId?.trim() || null,
 			pollIntervalSec: Math.max(MIN_POLL_INTERVAL_SEC, Number(cfg.pollIntervalSec) || 20),
-			archiveDir: resolveDreamInboxArchiveDir(cfg.archiveDir),
+			archiveDir,
 			lastPollAt: this.lastPollAt,
 			lastError: this.lastError,
 			currentFileName: this.currentFileName,
 			processedCount: this.processedCount,
+			pendingQueueCount,
+			orchestratorActive,
+			orchestratorDispatchedCount,
 			recentProcessed: this.recentProcessed.map((r) => ({ ...r })),
 		};
 	}
@@ -424,6 +455,188 @@ export class DreamInboxWatcher {
 		}
 	}
 
+	/**
+	 * Called by SlideFlow whenever an Orchestrator job finishes (cleanly or with error).
+	 * Releases the queue lock for that orchestrator and immediately launches a fresh one
+	 * ONLY if new `pending` documents arrived during shutdown.
+	 */
+	public async onOrchestratorFinished(
+		orchestratorId: string,
+		exitCode: number,
+		errorSummary?: string | null
+	): Promise<void> {
+		if (this.disposed || !orchestratorId) return;
+		const archiveDir = this.getArchiveDir();
+		let pendingCount = 0;
+		try {
+			const res = finalizeOrchestratorInQueue(archiveDir, orchestratorId, exitCode, errorSummary);
+			pendingCount = res.pendingCount;
+		} catch (err) {
+			console.error("[SlideFlow DreamInboxWatcher] finalizeOrchestratorInQueue failed:", err);
+		}
+		this.emit();
+		if (pendingCount > 0 && this.status !== "stopped" && this.status !== "paused") {
+			await this.ensureOrchestratorForPendingQueue([]);
+		}
+	}
+
+	/**
+	 * Ensures an Orchestrator is running ONLY if there is >= 1 `pending` document in the local queue.
+	 * Strictly serialized so rapid bursts or shutdown callbacks can never launch two Orchestrators.
+	 */
+	public async ensureOrchestratorForPendingQueue(
+		newlyEnqueued: DreamInboxQueueItem[] = []
+	): Promise<void> {
+		if (this.disposed) return;
+		if (this.orchestratorEnsurePromise) {
+			await this.orchestratorEnsurePromise;
+			// Re-check once after in-flight ensure settles if we had new docs
+			if (newlyEnqueued.length === 0) return;
+		}
+
+		const run = this.runEnsureOrchestrator(newlyEnqueued);
+		this.orchestratorEnsurePromise = run;
+		try {
+			await run;
+		} finally {
+			if (this.orchestratorEnsurePromise === run) {
+				this.orchestratorEnsurePromise = null;
+			}
+		}
+	}
+
+	private async runEnsureOrchestrator(newlyEnqueued: DreamInboxQueueItem[]): Promise<void> {
+		if (this.disposed) return;
+		const archiveDir = this.getArchiveDir();
+		const snapshot = readDreamInboxQueueSnapshot(archiveDir);
+		const pendingCount = snapshot.items.filter((it) => it.status === "pending").length;
+
+		// Strict invariant: NEVER spawn an idle Orchestrator when no document is waiting!
+		if (pendingCount === 0) {
+			return;
+		}
+
+		// Check if an existing Orchestrator is already alive (sentinel alive, grace window, OR active Hub turn)
+		const existingOrch = snapshot.activeOrchestrator;
+		if (existingOrch) {
+			let alreadyAlive = isOrchestratorRecordExpectingWakeup(existingOrch);
+			if (!alreadyAlive && existingOrch.conversationId && this.callbacks.isHubConversationRunning) {
+				try {
+					alreadyAlive = await this.callbacks.isHubConversationRunning(existingOrch.conversationId);
+				} catch {
+					alreadyAlive = false;
+				}
+			}
+
+			if (alreadyAlive) {
+				if (newlyEnqueued.length > 0) {
+					await this.callbacks.onDocumentsQueuedForActiveOrchestrator?.(
+						existingOrch,
+						newlyEnqueued
+					);
+					for (const doc of newlyEnqueued) {
+						this.recordProcessed({
+							fileId: doc.fileId,
+							fileName: doc.fileName,
+							archivedPath: doc.archivedPath,
+							conversationId: existingOrch.conversationId,
+							jobId: existingOrch.jobId,
+							processedAt: new Date().toISOString(),
+							status: "queued",
+							error: null,
+						});
+					}
+					const label =
+						newlyEnqueued.length === 1
+							? `« ${newlyEnqueued[0].fileName} »`
+							: `${newlyEnqueued.length} documents`;
+					this.callbacks.onNotify?.(
+						`📥 Dream_Inbox : ${label} archivé et ajouté à la file — réveil de l'Orchestrateur actif (< 2 s).`,
+						7000
+					);
+				}
+				this.emit();
+				return;
+			}
+		}
+
+		// No live Orchestrator -> claim all pending docs atomically & launch ONE single Orchestrator
+		const orchestratorId = `orch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+		const jobId = `inbox_${orchestratorId}`;
+		const claim = claimPendingForNewOrchestrator(archiveDir, {
+			orchestratorId,
+			jobId,
+			backendMode: "hub",
+			allowClaimEvenIfExisting: Boolean(existingOrch),
+		});
+
+		if (claim.action === "already_active") {
+			if (claim.activeOrchestrator && newlyEnqueued.length > 0) {
+				await this.callbacks.onDocumentsQueuedForActiveOrchestrator?.(
+					claim.activeOrchestrator,
+					newlyEnqueued
+				);
+			}
+			this.emit();
+			return;
+		}
+		if (claim.action === "empty" || claim.claimedItems.length === 0) {
+			return;
+		}
+
+		try {
+			this.statusDetail = `Lancement Orchestrateur (${claim.claimedItems.length} doc${
+				claim.claimedItems.length > 1 ? "s" : ""
+			})`;
+			this.emit();
+
+			const launched = await this.callbacks.launchDreamInboxOrchestrator({
+				orchestratorId,
+				jobId,
+				archiveDir,
+				docs: claim.claimedItems,
+			});
+
+			for (const doc of claim.claimedItems) {
+				this.recordProcessed({
+					fileId: doc.fileId,
+					fileName: doc.fileName,
+					archivedPath: doc.archivedPath,
+					conversationId: launched.conversationId,
+					jobId: launched.jobId,
+					processedAt: new Date().toISOString(),
+					status: "launched",
+					error: null,
+				});
+			}
+
+			const label =
+				claim.claimedItems.length === 1
+					? `« ${claim.claimedItems[0].fileName} »`
+					: `${claim.claimedItems.length} documents`;
+			this.callbacks.onNotify?.(
+				`📥 Dream_Inbox : Orchestrateur démarré pour ${label} (Gemini 4 Neon XHigh).`,
+				7000
+			);
+			this.emit();
+		} catch (err: any) {
+			// Fail-Fast rollback: put claimed docs back to `pending` so nothing is ever lost
+			rollbackOrchestratorLaunch(
+				archiveDir,
+				orchestratorId,
+				claim.claimedItems.map((c) => c.id)
+			);
+			const errMsg = err?.message || String(err);
+			this.lastError = `Orchestrateur : ${errMsg}`;
+			console.error("[SlideFlow DreamInboxWatcher] Failed launching Orchestrator:", err);
+			this.callbacks.onNotify?.(
+				`❌ Dream_Inbox Orchestrateur : ${errMsg} (documents conservés en file).`,
+				10_000
+			);
+			this.emit();
+		}
+	}
+
 	private scheduleNextPoll(delayMs?: number): void {
 		this.clearTimer();
 		if (this.disposed) return;
@@ -473,29 +686,25 @@ export class DreamInboxWatcher {
 				this.callbacks.onFolderIdResolved?.(folderId);
 			}
 
-			if (files.length === 0) {
-				if (prevStatus === "paused") {
-					this.status = "paused";
-					this.statusDetail = "En pause";
-				} else if (prevStatus === "stopped") {
-					this.status = "stopped";
-					this.statusDetail = "Arrêté";
-				} else {
-					this.status = "active";
-					this.statusDetail = "Actif — dossier vide";
-				}
-				this.currentFileName = null;
-				this.emit();
-				return;
-			}
+			const archiveDir = resolveDreamInboxArchiveDir(cfg.archiveDir);
+			const newlyEnqueued: DreamInboxQueueItem[] = [];
 
+			// Step 1-3: Immediately ingest ALL detected files into local archive + Drive trash + local queue
 			for (const file of files) {
 				if (this.disposed || this.status === "stopped") break;
 				if (this.inFlightFileIds.has(file.id)) continue;
-				await this.processSingleFile(file, resolveDreamInboxArchiveDir(cfg.archiveDir));
+				const enqueued = await this.ingestSingleFileToQueue(file, archiveDir);
+				if (enqueued) {
+					newlyEnqueued.push(enqueued);
+				}
 			}
 
-			if (!this.disposed && this.status === "processing") {
+			// Step 4: Launch Orchestrator on-demand (for newly enqueued OR leftover pending docs at startup/wake)
+			if (!this.disposed && this.status !== "stopped") {
+				await this.ensureOrchestratorForPendingQueue(newlyEnqueued);
+			}
+
+			if (!this.disposed && (this.status === "processing" || files.length === 0)) {
 				if (prevStatus === "paused") {
 					this.status = "paused";
 					this.statusDetail = "En pause";
@@ -504,7 +713,7 @@ export class DreamInboxWatcher {
 					this.statusDetail = "Arrêté";
 				} else {
 					this.status = "active";
-					this.statusDetail = "Actif — veille Dream_Inbox";
+					this.statusDetail = files.length === 0 ? "Actif — dossier vide" : "Actif — veille Dream_Inbox";
 				}
 			}
 			this.currentFileName = null;
@@ -516,7 +725,6 @@ export class DreamInboxWatcher {
 			console.error("[SlideFlow DreamInboxWatcher] Poll error:", err);
 
 			if (err instanceof DreamInboxAuthError || err?.fatalAuth === true) {
-				// Fatal auth/scope error: stop polling until user reconnects Google Drive
 				this.consecutiveErrors = 0;
 				this.status = "error";
 				this.statusDetail = "Autorisation Google Drive requise";
@@ -526,7 +734,6 @@ export class DreamInboxWatcher {
 				return;
 			}
 
-			// Transient network/API error: keep retrying with bounded backoff
 			this.consecutiveErrors += 1;
 			if (this.status !== "paused" && this.status !== "stopped") {
 				this.status = "error";
@@ -549,12 +756,15 @@ export class DreamInboxWatcher {
 	}
 
 	/**
-	 * Executes the strict 3-step transactional sequence for one detected Drive document:
+	 * Executes the strict transactional ingestion sequence for one detected Drive document:
 	 *   1) Download & archive locally outside the vault (verified non-empty)
-	 *   2) Trash on Google Drive & verify `trashed === true` BEFORE launching the agent
-	 *   3) Launch native `/one-shot` conversation in Antigravity Hub
+	 *   2) Trash on Google Drive & verify `trashed === true` (+ sync local processed registry)
+	 *   3) Enqueue as `pending` in `_dream_inbox_queue.json` (zero debounce, zero agent collision)
 	 */
-	private async processSingleFile(file: DriveInboxFile, archiveDir: string): Promise<void> {
+	private async ingestSingleFileToQueue(
+		file: DriveInboxFile,
+		archiveDir: string
+	): Promise<DreamInboxQueueItem | null> {
 		this.inFlightFileIds.add(file.id);
 		this.status = "processing";
 		this.currentFileName = file.name;
@@ -567,41 +777,27 @@ export class DreamInboxWatcher {
 			const content = await this.driveClient.downloadFileText(file);
 			archivedPath = writeDreamInboxLocalArchive(archiveDir, file, content);
 
-			// Step 2: Trash on Google Drive & strictly verify BEFORE launching agent
+			// Step 2: Trash on Google Drive & strictly verify BEFORE enqueuing
 			this.statusDetail = `Suppression Drive : ${file.name}`;
 			this.emit();
 			await this.driveClient.trashFile(file.id);
 			recordProcessedInLocalRegistry(file, archivedPath);
 
-			// Step 3: Launch native /one-shot session in Antigravity Hub
-			this.statusDetail = `Lancement AGY : ${file.name}`;
+			// Step 3: Enqueue in off-vault local queue
+			this.statusDetail = `Mise en file : ${file.name}`;
 			this.emit();
-			const launched = await this.callbacks.launchOneShotForInboxDoc({
+			const { item } = enqueueDreamInboxDocument(archiveDir, {
 				fileId: file.id,
 				fileName: file.name,
 				archivedPath,
-				content,
 				modifiedTime: file.modifiedTime || new Date().toISOString(),
 			});
 
 			this.processedCount += 1;
-			this.recordProcessed({
-				fileId: file.id,
-				fileName: file.name,
-				archivedPath,
-				conversationId: launched.conversationId,
-				jobId: launched.jobId,
-				processedAt: new Date().toISOString(),
-				status: "launched",
-				error: null,
-			});
-			this.callbacks.onNotify?.(
-				`📥 Dream_Inbox : « ${file.name} » archivé, retiré de Drive et lancé dans Antigravity.`,
-				7000
-			);
+			return item;
 		} catch (err: any) {
 			const errMsg = err?.message || String(err);
-			console.error(`[SlideFlow DreamInboxWatcher] Failed processing "${file.name}":`, err);
+			console.error(`[SlideFlow DreamInboxWatcher] Failed ingesting "${file.name}":`, err);
 			this.lastError = `${file.name} : ${errMsg}`;
 			this.recordProcessed({
 				fileId: file.id,
@@ -617,10 +813,10 @@ export class DreamInboxWatcher {
 				`❌ Dream_Inbox Watcher (« ${file.name} ») : ${errMsg}`,
 				10_000
 			);
-			// Re-throw fatal auth errors so poll loop pauses cleanly
 			if (err instanceof DreamInboxAuthError || err?.fatalAuth === true) {
 				throw err;
 			}
+			return null;
 		} finally {
 			this.inFlightFileIds.delete(file.id);
 		}
