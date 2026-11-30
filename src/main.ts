@@ -2146,6 +2146,7 @@ export default class SlideFlowPlugin extends Plugin {
 			onToggleHighlight: () => void this.toggleMarkdownHighlight(),
 			onToggleDiff: () => this.toggleDiffMode(),
 			onNextDiffSlide: () => this.jumpToNextDiffSlide(),
+			onPrevDiffSlide: () => this.jumpToPrevDiffSlide(),
 			onToggleReviewDrawer: () => this.toggleReviewDrawer(),
 			onOpenGeneralComment: () => this.openReviewDrawerForGeneralComment(),
 			onCopyOneShot: () => void this.handleSlideCtrlEnter(),
@@ -2611,27 +2612,44 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	private jumpToNextDiffSlide() {
+		this.jumpToDiffSlide(1);
+	}
+
+	private jumpToPrevDiffSlide() {
+		this.jumpToDiffSlide(-1);
+	}
+
+	private jumpToDiffSlide(direction: 1 | -1) {
 		const dirtyIds = this.getDirtyNodeIdSet();
 		if (!this.activeDiffContext || dirtyIds.size === 0) {
 			new Notice("All diffs in this note are already validated.");
 			return;
 		}
-		const currIdx = this.flatNodes.findIndex((n) => n.id === this.currentNode?.id);
-		const skipRoot = this.flatNodes.length > 1;
+		const n = this.flatNodes.length;
+		if (n === 0) return;
+		const currIdx = this.flatNodes.findIndex((node) => node.id === this.currentNode?.id);
+		const startIdx = currIdx >= 0 ? currIdx : (direction === 1 ? -1 : n);
+		const skipRoot = n > 1;
 
-		for (let offset = 1; offset <= this.flatNodes.length; offset++) {
-			const idx = (currIdx + offset) % this.flatNodes.length;
+		for (let offset = 1; offset <= n; offset++) {
+			const idx = ((startIdx + direction * offset) % n + n) % n;
 			const cand = this.flatNodes[idx];
 			if (skipRoot && cand.level === 0) continue;
 			if (dirtyIds.has(cand.id)) {
 				const target = this.resolveNavigableTarget(cand) || cand;
-				if (target.isVirtualDeleted && !this.diffEnabled) {
+				if (!this.diffEnabled) {
 					this.diffEnabled = true;
 				}
-				const wrapped = currIdx >= 0 && idx < currIdx;
+				const wrapped =
+					currIdx >= 0 &&
+					((direction === 1 && idx < currIdx) || (direction === -1 && idx > currIdx));
 				void this.goToNode(target, "jump", "start");
 				if (wrapped) {
-					new Notice("Wrapped to an earlier unvalidated diff.");
+					new Notice(
+						direction === 1
+							? "Wrapped to an earlier unvalidated diff."
+							: "Wrapped to a later unvalidated diff."
+					);
 				}
 				return;
 			}

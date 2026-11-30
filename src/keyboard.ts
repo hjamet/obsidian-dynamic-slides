@@ -15,6 +15,7 @@ export interface KeyboardNavigatorCallbacks {
 	onToggleHighlight?: () => void;
 	onToggleDiff?: () => void;
 	onNextDiffSlide?: () => void;
+	onPrevDiffSlide?: () => void;
 	onToggleReviewDrawer?: () => void;
 	onOpenGeneralComment?: () => void;
 	onCopyOneShot?: () => void;
@@ -176,6 +177,36 @@ export class KeyboardNavigator {
 				evt.stopPropagation();
 				this.callbacks.onOpenGeneralComment();
 				return;
+			}
+		}
+
+		// Ctrl+Arrow / Cmd+Arrow -> Jump directly to next or previous diff slide
+		if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && !evt.shiftKey) {
+			if (
+				evt.code === "ArrowRight" ||
+				evt.key === "ArrowRight" ||
+				evt.code === "ArrowDown" ||
+				evt.key === "ArrowDown"
+			) {
+				if (this.callbacks.onNextDiffSlide) {
+					evt.preventDefault();
+					evt.stopPropagation();
+					this.callbacks.onNextDiffSlide();
+					return;
+				}
+			}
+			if (
+				evt.code === "ArrowLeft" ||
+				evt.key === "ArrowLeft" ||
+				evt.code === "ArrowUp" ||
+				evt.key === "ArrowUp"
+			) {
+				if (this.callbacks.onPrevDiffSlide) {
+					evt.preventDefault();
+					evt.stopPropagation();
+					this.callbacks.onPrevDiffSlide();
+					return;
+				}
 			}
 		}
 

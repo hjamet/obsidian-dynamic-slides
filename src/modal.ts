@@ -186,7 +186,7 @@ export class PresentationModal extends Component {
 
 		this.diffToggleBtnEl = actionDockEl.createEl("button", {
 			cls: "slideflow-dock-btn slideflow-diff-btn",
-			attr: { type: "button", title: "Toggle diff view (D · N next diff)" }
+			attr: { type: "button", title: "Toggle diff view (D · Ctrl+←/→ or N prev/next diff)" }
 		});
 		this.diffToggleBtnEl.innerHTML = `<span>Diff</span> <strong>D</strong>`;
 		this.diffToggleBtnEl.style.display = "none";
