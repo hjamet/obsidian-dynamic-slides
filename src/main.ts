@@ -1354,7 +1354,9 @@ export default class SlideFlowPlugin extends Plugin {
 		if (freshMarkdown === this.activeLoadedMarkdown) return;
 
 		this.activeLoadedMarkdown = freshMarkdown;
-		await this.baselinesStore.reload().catch(() => undefined);
+		await this.baselinesStore.reload().catch((err) => {
+			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+		});
 
 		const parsed = parseMarkdownSections(freshMarkdown);
 		const prevNode = this.currentNode;
@@ -3882,7 +3884,9 @@ export default class SlideFlowPlugin extends Plugin {
 				});
 			}
 
-			await this.baselinesStore.reload().catch(() => undefined);
+			await this.baselinesStore.reload().catch((err) => {
+			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+		});
 
 			const markdownText = await this.readFreshMarkdownForFile(targetFile);
 			this.activeLoadedMarkdown = markdownText;
@@ -3945,7 +3949,9 @@ export default class SlideFlowPlugin extends Plugin {
 
 		const parentFrame = this.documentStack.pop()!;
 		this.activeSourcePath = parentFrame.filePath;
-		await this.baselinesStore.reload().catch(() => undefined);
+		await this.baselinesStore.reload().catch((err) => {
+			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+		});
 
 		const parentFile = this.app.vault.getAbstractFileByPath(parentFrame.filePath);
 		if (parentFile instanceof TFile) {

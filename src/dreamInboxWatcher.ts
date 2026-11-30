@@ -182,46 +182,6 @@ export function writeDreamInboxLocalArchive(
 	return path.resolve(targetPath);
 }
 
-/**
- * Best-effort sync with `~/.aivc/dream_inbox_processed.json` so CLI `/dream` stays aligned
- * with files already archived & trashed by the SlideFlow Watcher.
- */
-function recordProcessedInLocalRegistry(
-	file: DriveInboxFile,
-	archivedPath: string
-): void {
-	try {
-		const aivcDir = path.join(os.homedir(), ".aivc");
-		const regPath = path.join(aivcDir, "dream_inbox_processed.json");
-		let reg: { processed: Record<string, any> } = { processed: {} };
-		if (fs.existsSync(regPath)) {
-			const parsed = JSON.parse(fs.readFileSync(regPath, "utf8"));
-			if (parsed && typeof parsed === "object" && parsed.processed) {
-				reg = parsed;
-			}
-		} else {
-			fs.mkdirSync(aivcDir, { recursive: true });
-		}
-
-		const entry = {
-			trashed_at: new Date().toISOString(),
-			method: "slideflow_watcher_drive_api",
-			name: file.name,
-			doc_id: file.id,
-			local_path: archivedPath,
-		};
-		reg.processed[file.id] = entry;
-		if (file.name) {
-			reg.processed[file.name] = entry;
-			const stem = sanitizeArchiveStem(file.name, file.id);
-			if (stem) reg.processed[stem] = entry;
-		}
-		fs.writeFileSync(regPath, JSON.stringify(reg, null, 2), "utf8");
-	} catch (err) {
-		console.warn("[SlideFlow DreamInboxWatcher] Local registry update skipped:", err);
-	}
-}
-
 export class DreamInboxWatcher {
 	private callbacks: DreamInboxWatcherCallbacks;
 	private driveClient: DreamInboxDriveClient;
@@ -781,7 +741,6 @@ export class DreamInboxWatcher {
 			this.statusDetail = `Suppression Drive : ${file.name}`;
 			this.emit();
 			await this.driveClient.trashFile(file.id);
-			recordProcessedInLocalRegistry(file, archivedPath);
 
 			// Step 3: Enqueue in off-vault local queue
 			this.statusDetail = `Mise en file : ${file.name}`;

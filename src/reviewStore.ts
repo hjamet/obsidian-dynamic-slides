@@ -17,6 +17,13 @@ import { App } from "obsidian";
 import * as path from "path";
 import { CommentScopeType } from "./contextExtractor";
 import { CommentImageAttachment, deleteTempImageSafe } from "./commentImages";
+import {
+	PENDING_REVIEWS_LOCK_NAME,
+	readVaultJsonAtomic,
+	resolveVaultAbsPath,
+	withCrossProcessFileLockAsync,
+	writeVaultTextAtomic,
+} from "./atomicJsonStore";
 
 export type { CommentImageAttachment };
 
@@ -177,35 +184,34 @@ export class ReviewStore {
 		return `${this.pluginDir}/pending_reviews.json`;
 	}
 
+	/** Serializes in-process (`writeChain`) AND inter-process (`slideflow_pending_reviews.lock`). */
 	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.writeChain.then(fn, fn);
+		const useOsLock = resolveVaultAbsPath(this.app, this.pendingFilePath) !== null;
+		const locked = () =>
+			withCrossProcessFileLockAsync(PENDING_REVIEWS_LOCK_NAME, fn, { enabled: useOsLock });
+		const next = this.writeChain.then(locked, locked);
 		this.writeChain = next.then(() => undefined, () => undefined);
 		return next;
 	}
 
 	private async saveToDiskUnlocked(): Promise<void> {
-		const adapter = this.app.vault.adapter;
-		if (!(await adapter.exists(this.pluginDir))) {
-			await adapter.mkdir(this.pluginDir);
-		}
 		const payload: PendingReviewsFile = {
 			version: 2,
 			comments: this.comments,
 			wipBatches: this.wipBatches,
 		};
-		await adapter.write(this.pendingFilePath, JSON.stringify(payload, null, 2));
+		await writeVaultTextAtomic(this.app, this.pendingFilePath, JSON.stringify(payload, null, 2));
 	}
 
 	public loadFromDisk(): Promise<ReviewComment[]> {
 		return this.enqueue(async () => {
-			const adapter = this.app.vault.adapter;
-			if (!(await adapter.exists(this.pendingFilePath))) {
+			const res = await readVaultJsonAtomic<PendingReviewsFile>(this.app, this.pendingFilePath);
+			if (!res) {
 				this.comments = [];
 				this.wipBatches = [];
-				return this.comments;
+				return [];
 			}
-			const raw = await adapter.read(this.pendingFilePath);
-			const parsed = JSON.parse(raw) as PendingReviewsFile;
+			const parsed = res.data;
 			this.comments = Array.isArray(parsed?.comments) ? parsed.comments : [];
 			this.wipBatches = Array.isArray(parsed?.wipBatches) ? parsed.wipBatches : [];
 			return [...this.comments];

@@ -14,6 +14,13 @@ import * as fs from "fs";
 import * as path from "path";
 import { GENERAL_NOTE_PATH } from "./reviewStore";
 import { isPidAlive } from "./dreamInboxQueue";
+import {
+	ACTIVE_JOBS_LOCK_NAME,
+	readVaultJsonAtomic,
+	resolveVaultAbsPath,
+	withCrossProcessFileLockAsync,
+	writeVaultTextAtomic,
+} from "./atomicJsonStore";
 export { isPidAlive };
 
 export const ACTIVE_JOBS_FILE_PATH = "_agents/slideflow_active_jobs.json";
@@ -267,28 +274,22 @@ export class ActiveJobsTracker {
 		}
 	}
 
+	/**
+	 * Reads the jobs list straight from disk. Returns `[]` ONLY when the file does not exist:
+	 * an unreadable/invalid file throws (Fail-Fast) instead of being silently overwritten by `[]`.
+	 */
 	private async loadJobsRaw(): Promise<SlideFlowCliJob[]> {
-		const adapter = this.app.vault.adapter;
-		if (!(await adapter.exists(ACTIVE_JOBS_FILE_PATH))) {
-			return [];
+		const res = await readVaultJsonAtomic<ActiveJobsPayload>(this.app, ACTIVE_JOBS_FILE_PATH);
+		if (!res) return [];
+		if (!res.data || !Array.isArray(res.data.jobs)) {
+			throw new Error(`Format invalide dans ${ACTIVE_JOBS_FILE_PATH}: tableau { jobs } attendu.`);
 		}
-		try {
-			const raw = await adapter.read(ACTIVE_JOBS_FILE_PATH);
-			const parsed = JSON.parse(raw) as ActiveJobsPayload;
-			return Array.isArray(parsed?.jobs) ? parsed.jobs : [];
-		} catch {
-			return [];
-		}
+		return res.data.jobs;
 	}
 
 	private async saveJobsRaw(jobs: SlideFlowCliJob[]): Promise<void> {
-		const adapter = this.app.vault.adapter;
-		const parentDir = ACTIVE_JOBS_FILE_PATH.split("/").slice(0, -1).join("/");
-		if (parentDir && !(await adapter.exists(parentDir))) {
-			await adapter.mkdir(parentDir);
-		}
 		const payload: ActiveJobsPayload = { version: 2, jobs };
-		await adapter.write(ACTIVE_JOBS_FILE_PATH, JSON.stringify(payload, null, 2));
+		await writeVaultTextAtomic(this.app, ACTIVE_JOBS_FILE_PATH, JSON.stringify(payload, null, 2));
 	}
 
 	public async orderNotesForJob(
@@ -336,8 +337,15 @@ export class ActiveJobsTracker {
 		return sorted.map((e) => e.label);
 	}
 
+	/** Serializes in-process (`writeChain`) AND inter-process (`slideflow_active_jobs.lock`). */
 	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.writeChain.then(fn, fn);
+		const useOsLock = resolveVaultAbsPath(this.app, ACTIVE_JOBS_FILE_PATH) !== null;
+		const locked = () =>
+			withCrossProcessFileLockAsync(ACTIVE_JOBS_LOCK_NAME, fn, { enabled: useOsLock }).catch((err) => {
+				console.error("[SlideFlow ActiveJobsTracker] Transaction failed:", err);
+				throw err;
+			});
+		const next = this.writeChain.then(locked, locked);
 		this.writeChain = next.then(() => undefined, () => undefined);
 		return next;
 	}

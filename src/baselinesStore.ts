@@ -6,10 +6,22 @@
  *   so diffs disappear on the NEXT opening while staying visible in the current session.
  * - Automatically purges the entire note entry (0 byte) once all dirty slides of that note
  *   have been viewed > 1 second.
+ * - Concurrency (v2.19.2): every read-modify-write runs under the OS-wide lock
+ *   `os.tmpdir()/slideflow_unread_baselines.lock` shared with the Python hook
+ *   `unread_baseline_hook.py`, and the file is replaced atomically (fsynced temp + rename).
  */
 
 import { App } from "obsidian";
 import { hashText, SeenSlideRecord } from "./diffEngine";
+import {
+	FileStamp,
+	readVaultJsonAtomic,
+	resolveVaultAbsPath,
+	statVaultFile,
+	UNREAD_BASELINES_LOCK_NAME,
+	withCrossProcessFileLockAsync,
+	writeVaultTextAtomic,
+} from "./atomicJsonStore";
 
 export const UNREAD_BASELINES_PATH = "_agents/unread_baselines.json";
 
@@ -33,28 +45,46 @@ export function normalizeVaultPath(p: string): string {
 export class BaselinesStore {
 	private app: App;
 	private cache: UnreadBaselinesPayload = { version: 1, notes: {} };
+	/** `(mtimeMs, size)` of the on-disk file matching `cache` (null = file absent / never read). */
+	private cacheStamp: FileStamp | null = null;
 	private writeChain: Promise<void> = Promise.resolve();
 
 	constructor(app: App) {
 		this.app = app;
 	}
 
-	public async reload(): Promise<UnreadBaselinesPayload> {
-		const adapter = this.app.vault.adapter;
-		const exists = await adapter.exists(UNREAD_BASELINES_PATH);
-		if (!exists) {
-			this.cache = { version: 1, notes: {} };
-			return this.cache;
-		}
-		const raw = await adapter.read(UNREAD_BASELINES_PATH);
-		const parsed = JSON.parse(raw) as UnreadBaselinesPayload;
-		if (!parsed || typeof parsed !== "object" || typeof parsed.notes !== "object") {
+	private async readFromDisk(): Promise<{ payload: UnreadBaselinesPayload; stamp: FileStamp | null }> {
+		const res = await readVaultJsonAtomic<UnreadBaselinesPayload>(this.app, UNREAD_BASELINES_PATH);
+		if (!res) return { payload: { version: 1, notes: {} }, stamp: null };
+		const parsed = res.data;
+		if (!parsed || typeof parsed !== "object" || typeof parsed.notes !== "object" || parsed.notes === null) {
 			throw new Error(`Format invalide dans ${UNREAD_BASELINES_PATH}: objet { notes } attendu.`);
 		}
-		this.cache = {
-			version: parsed.version || 1,
-			notes: parsed.notes || {},
+		return {
+			payload: { version: parsed.version || 1, notes: parsed.notes },
+			stamp: { mtimeMs: res.mtimeMs, size: res.size },
 		};
+	}
+
+	/**
+	 * Refreshes the in-memory cache. Skips re-parsing (~2 MB) when the on-disk `(mtimeMs, size)`
+	 * is unchanged since the last read, unless `forceDisk` is set.
+	 */
+	public async reload(forceDisk: boolean = false): Promise<UnreadBaselinesPayload> {
+		if (!forceDisk) {
+			const st = await statVaultFile(this.app, UNREAD_BASELINES_PATH);
+			if (st === null) {
+				this.cache = { version: 1, notes: {} };
+				this.cacheStamp = null;
+				return this.cache;
+			}
+			if (this.cacheStamp && st.mtimeMs === this.cacheStamp.mtimeMs && st.size === this.cacheStamp.size) {
+				return this.cache;
+			}
+		}
+		const { payload, stamp } = await this.readFromDisk();
+		this.cache = payload;
+		this.cacheStamp = stamp;
 		return this.cache;
 	}
 
@@ -77,14 +107,32 @@ export class BaselinesStore {
 		return Object.keys(this.cache.notes);
 	}
 
-	private async saveLocked(payload: UnreadBaselinesPayload): Promise<void> {
-		const adapter = this.app.vault.adapter;
-		const parentDir = UNREAD_BASELINES_PATH.split("/").slice(0, -1).join("/");
-		if (parentDir && !(await adapter.exists(parentDir))) {
-			await adapter.mkdir(parentDir);
-		}
-		await adapter.write(UNREAD_BASELINES_PATH, JSON.stringify(payload, null, 2));
-		this.cache = payload;
+	/**
+	 * Full cross-process transaction: lock -> fresh disk read -> mutate -> atomic write (only if
+	 * `changed`) -> cache refresh. Serialized in-process by `writeChain`, inter-process by the lock.
+	 */
+	private transact<T>(mutate: (data: UnreadBaselinesPayload) => { changed: boolean; result: T }): Promise<T> {
+		const useOsLock = resolveVaultAbsPath(this.app, UNREAD_BASELINES_PATH) !== null;
+		const run = () =>
+			withCrossProcessFileLockAsync(
+				UNREAD_BASELINES_LOCK_NAME,
+				async () => {
+					const { payload, stamp } = await this.readFromDisk();
+					const { changed, result } = mutate(payload);
+					if (changed) {
+						await writeVaultTextAtomic(this.app, UNREAD_BASELINES_PATH, JSON.stringify(payload, null, 2));
+						this.cacheStamp = await statVaultFile(this.app, UNREAD_BASELINES_PATH);
+					} else {
+						this.cacheStamp = stamp;
+					}
+					this.cache = payload;
+					return result;
+				},
+				{ enabled: useOsLock }
+			);
+		const chained = this.writeChain.then(run, run);
+		this.writeChain = chained.then(() => undefined, () => undefined);
+		return chained;
 	}
 
 	/**
@@ -100,53 +148,41 @@ export class BaselinesStore {
 		deletedSectionsHash?: string | null
 	): Promise<{ purgedNote: boolean }> {
 		const norm = normalizeVaultPath(notePath);
-		const run = async (): Promise<{ purgedNote: boolean }> => {
-			const data = await this.reload();
+		return this.transact<{ purgedNote: boolean }>((data) => {
 			const entry = data.notes[norm];
 			if (!entry) {
-				return { purgedNote: true };
+				return { changed: false, result: { purgedNote: true } };
 			}
-			if (!entry.seenSlides) {
-				entry.seenSlides = {};
-			}
-
+			let changed = false;
+			const seen = entry.seenSlides || {};
 			const nowIso = new Date().toISOString();
-			for (const item of items) {
-				const currentHash = currentHashesByKey[item.slideKey] || hashText(item.text);
-				entry.seenSlides[item.slideKey] = {
-					hash: currentHash,
-					text: item.text,
-					seenAt: nowIso,
-				};
-			}
+			const upsert = (key: string, hash: string, text: string) => {
+				const prev = seen[key];
+				if (prev && prev.hash === hash && prev.text === text) return;
+				seen[key] = { hash, text, seenAt: nowIso };
+				changed = true;
+			};
 
-			if (deletedSectionsHash) {
-				entry.seenSlides["__deleted__"] = {
-					hash: deletedSectionsHash,
-					text: "",
-					seenAt: nowIso,
-				};
+			for (const item of items) {
+				upsert(item.slideKey, currentHashesByKey[item.slideKey] || hashText(item.text), item.text);
 			}
+			if (deletedSectionsHash) {
+				upsert("__deleted__", deletedSectionsHash, "");
+			}
+			if (changed) entry.seenSlides = seen;
 
 			// Check if every dirty slide of this note has now been seen with matching hash
 			const allSeen = allDirtySlideKeys.every((k) => {
-				const rec = entry.seenSlides?.[k];
+				const rec = seen[k];
 				return Boolean(rec && rec.hash === currentHashesByKey[k]);
 			});
 
-			let purgedNote = false;
 			if (allSeen) {
 				delete data.notes[norm];
-				purgedNote = true;
+				return { changed: true, result: { purgedNote: true } };
 			}
-
-			await this.saveLocked(data);
-			return { purgedNote };
-		};
-
-		const chained = this.writeChain.then(run, run);
-		this.writeChain = chained.then(() => undefined, () => undefined);
-		return chained;
+			return { changed, result: { purgedNote: false } };
+		});
 	}
 
 	/**
@@ -171,18 +207,13 @@ export class BaselinesStore {
 
 	public markEntireNoteRead(notePath: string): Promise<boolean> {
 		const norm = normalizeVaultPath(notePath);
-		const run = async (): Promise<boolean> => {
-			const data = await this.reload();
+		return this.transact<boolean>((data) => {
 			if (!data.notes[norm]) {
-				return false;
+				return { changed: false, result: false };
 			}
 			delete data.notes[norm];
-			await this.saveLocked(data);
-			return true;
-		};
-		const chained = this.writeChain.then(run, run);
-		this.writeChain = chained.then(() => undefined, () => undefined);
-		return chained;
+			return { changed: true, result: true };
+		});
 	}
 
 	/**
@@ -196,10 +227,9 @@ export class BaselinesStore {
 	): Promise<boolean> {
 		const norm = normalizeVaultPath(notePath);
 		if (replacements.length === 0) return Promise.resolve(false);
-		const run = async (): Promise<boolean> => {
-			const data = await this.reload();
+		return this.transact<boolean>((data) => {
 			const entry = data.notes[norm];
-			if (!entry) return false;
+			if (!entry) return { changed: false, result: false };
 
 			const applyToText = (raw: string): { text: string; changed: boolean } => {
 				const hasCrlf = raw.includes("\r\n");
@@ -236,13 +266,7 @@ export class BaselinesStore {
 					}
 				}
 			}
-			if (anyChanged) {
-				await this.saveLocked(data);
-			}
-			return anyChanged;
-		};
-		const chained = this.writeChain.then(run, run);
-		this.writeChain = chained.then(() => undefined, () => undefined);
-		return chained;
+			return { changed: anyChanged, result: anyChanged };
+		});
 	}
 }
