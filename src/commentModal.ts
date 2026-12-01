@@ -13,8 +13,11 @@ import { AnchorRect, setGreenSelectionHighlight } from "./contextExtractor";
 import { ReviewComment } from "./reviewStore";
 import { VoiceDictationService, VoiceProgressUpdate } from "./voiceDictation";
 import {
+	COMMENT_IMAGE_ICON_SVG,
 	CommentImageAttachment,
 	deleteTempImageSafe,
+	extractClipboardImageFiles,
+	readElectronClipboardImagePng,
 	readImageAsDataUrl,
 	saveImageBufferToTemp,
 } from "./commentImages";
@@ -50,7 +53,7 @@ interface StopVoiceResult {
 	hadError: boolean;
 }
 
-const IMAGE_ICON_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`;
+const IMAGE_ICON_SVG = COMMENT_IMAGE_ICON_SVG;
 const MIC_ICON_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
 
 export class CommentOverlayModal {
@@ -361,26 +364,7 @@ export class CommentOverlayModal {
 	private handlePaste(evt: ClipboardEvent): void {
 		if (!this.isOpenFlag) return;
 		const dt = evt.clipboardData;
-		const imageFiles: File[] = [];
-
-		if (dt?.items) {
-			for (let i = 0; i < dt.items.length; i++) {
-				const item = dt.items[i];
-				if (item.kind === "file" && item.type.startsWith("image/")) {
-					const f = item.getAsFile();
-					if (f) imageFiles.push(f);
-				}
-			}
-		}
-
-		if (imageFiles.length === 0 && dt?.files && dt.files.length > 0) {
-			for (let i = 0; i < dt.files.length; i++) {
-				const f = dt.files[i];
-				if (f.type.startsWith("image/")) {
-					imageFiles.push(f);
-				}
-			}
-		}
+		const imageFiles = extractClipboardImageFiles(dt);
 
 		if (imageFiles.length > 0) {
 			evt.preventDefault();
@@ -397,23 +381,11 @@ export class CommentOverlayModal {
 		}
 
 		// Electron native clipboard fallback (Windows Snipping Tool / raw DIB bitmaps)
-		const hasPlainText = Boolean(dt?.getData("text/plain"));
-		if (!hasPlainText) {
-			try {
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				const electronMod = (window as any).require?.("electron");
-				const nativeImg = electronMod?.clipboard?.readImage?.();
-				if (nativeImg && !nativeImg.isEmpty()) {
-					const pngBuf: Buffer = nativeImg.toPNG();
-					if (pngBuf && pngBuf.length > 0) {
-						evt.preventDefault();
-						evt.stopPropagation();
-						void this.attachImageBuffer(pngBuf, "image/png");
-					}
-				}
-			} catch {
-				// non-Electron or clipboard unavailable — let default paste proceed
-			}
+		const pngBuf = readElectronClipboardImagePng(dt);
+		if (pngBuf) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			void this.attachImageBuffer(pngBuf, "image/png");
 		}
 	}
 

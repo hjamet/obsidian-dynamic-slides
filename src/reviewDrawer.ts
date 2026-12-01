@@ -12,6 +12,7 @@
  * Failed CLI batches reappear here stamped with a red `failed` badge ready to be re-sent.
  */
 
+import { Notice } from "obsidian";
 import { ConfirmOverlayModal } from "./confirmModal";
 import {
 	GENERAL_NOTE_PATH,
@@ -20,7 +21,15 @@ import {
 	ReviewComment,
 } from "./reviewStore";
 import { stripHeadingLinksToPlainText } from "./headingUtils";
-import { readImageAsDataUrl } from "./commentImages";
+import {
+	COMMENT_IMAGE_ICON_SVG,
+	CommentImageAttachment,
+	deleteTempImageSafe,
+	extractClipboardImageFiles,
+	readElectronClipboardImagePng,
+	readImageAsDataUrl,
+	saveImageBufferToTemp,
+} from "./commentImages";
 
 export interface ReviewDrawerOpenOptions {
 	comments: ReviewComment[];
@@ -32,7 +41,10 @@ export interface ReviewDrawerOpenOptions {
 }
 
 export interface ReviewDrawerCallbacks {
-	onAddGeneralComment: (commentText: string) => Promise<ReviewComment | null>;
+	onAddGeneralComment: (
+		commentText: string,
+		images?: CommentImageAttachment[]
+	) => Promise<ReviewComment | null>;
 	onEditComment: (comment: ReviewComment) => void | Promise<void>;
 	onDeleteComment: (commentId: string) => Promise<void>;
 	onClearAll: () => Promise<void>;
@@ -50,6 +62,9 @@ export class ReviewDrawer {
 	private titleEl: HTMLElement | null = null;
 	private wipBadgeEl: HTMLElement | null = null;
 	private listEl: HTMLElement | null = null;
+	private generalBoxEl: HTMLElement | null = null;
+	private generalImagesStripEl: HTMLElement | null = null;
+	private generalFileInputEl: HTMLInputElement | null = null;
 	private generalInputEl: HTMLTextAreaElement | null = null;
 	private generalAddBtnEl: HTMLButtonElement | null = null;
 	private primaryBtnEl: HTMLButtonElement | null = null;
@@ -63,16 +78,20 @@ export class ReviewDrawer {
 	private wipBatchCount: number = 0;
 	private wipCommentCount: number = 0;
 	private comments: ReviewComment[] = [];
+	private generalAttachedImages: CommentImageAttachment[] = [];
+	private generalCreatedTempPaths: Set<string> = new Set();
 	private flatRows: Array<{ comment: ReviewComment; el: HTMLElement }> = [];
 	private selectedIndex: number = -1;
 
 	private boundKeyHandler: (evt: KeyboardEvent) => void;
+	private boundPasteHandler: (evt: ClipboardEvent) => void;
 
 	constructor(parentEl: HTMLElement, callbacks: ReviewDrawerCallbacks) {
 		this.parentEl = parentEl;
 		this.callbacks = callbacks;
 		this.confirmModal = new ConfirmOverlayModal(parentEl);
 		this.boundKeyHandler = this.handleKeyDown.bind(this);
+		this.boundPasteHandler = this.handlePaste.bind(this);
 	}
 
 	public isOpen(): boolean {
@@ -125,12 +144,63 @@ export class ReviewDrawer {
 		this.listEl = panelEl.createDiv({ cls: "slideflow-drawer-list" });
 		this.renderList();
 
-		const generalBoxEl = panelEl.createDiv({ cls: "slideflow-drawer-general-box" });
-		this.generalInputEl = generalBoxEl.createEl("textarea", {
+		this.generalAttachedImages = [];
+		this.generalCreatedTempPaths = new Set();
+
+		this.generalBoxEl = panelEl.createDiv({ cls: "slideflow-drawer-general-box" });
+		this.generalBoxEl.addEventListener("dragover", (evt) => {
+			if (evt.dataTransfer && Array.from(evt.dataTransfer.types).includes("Files")) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.generalBoxEl?.addClass("is-drag-over");
+			}
+		});
+		this.generalBoxEl.addEventListener("dragleave", () => {
+			this.generalBoxEl?.removeClass("is-drag-over");
+		});
+		this.generalBoxEl.addEventListener("drop", (evt) => {
+			this.generalBoxEl?.removeClass("is-drag-over");
+			const files = Array.from(evt.dataTransfer?.files || []).filter((f) =>
+				f.type.startsWith("image/")
+			);
+			if (files.length > 0) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				void this.attachGeneralImageFiles(files);
+			}
+		});
+
+		this.generalImagesStripEl = this.generalBoxEl.createDiv({
+			cls: "slideflow-drawer-general-images",
+		});
+		this.generalImagesStripEl.style.display = "none";
+
+		this.generalFileInputEl = this.generalBoxEl.createEl("input", {
+			cls: "slideflow-comment-file-input",
+			attr: {
+				type: "file",
+				accept: "image/*",
+				multiple: "multiple",
+			},
+		});
+		this.generalFileInputEl.style.display = "none";
+		this.generalFileInputEl.addEventListener("change", () => {
+			const files = Array.from(this.generalFileInputEl?.files || []).filter((f) =>
+				f.type.startsWith("image/")
+			);
+			if (files.length > 0) {
+				void this.attachGeneralImageFiles(files);
+			}
+			if (this.generalFileInputEl) this.generalFileInputEl.value = "";
+		});
+
+		const generalRowEl = this.generalBoxEl.createDiv({ cls: "slideflow-drawer-general-row" });
+		this.generalInputEl = generalRowEl.createEl("textarea", {
 			cls: "slideflow-drawer-general-input",
 			attr: {
 				rows: "2",
-				placeholder: "Add a general comment… (Ctrl+I · Enter to add, Shift+Enter newline)",
+				placeholder:
+					"Add a general comment… (Ctrl+I · Ctrl+V image · Enter to add, Shift+Enter newline)",
 			},
 		});
 		this.generalInputEl.addEventListener("input", () => {
@@ -138,7 +208,21 @@ export class ReviewDrawer {
 			this.updateGeneralAddButtonState();
 		});
 
-		this.generalAddBtnEl = generalBoxEl.createEl("button", {
+		const generalImgBtn = generalRowEl.createEl("button", {
+			cls: "slideflow-drawer-general-img-btn",
+			attr: {
+				type: "button",
+				title: "Attach image (or paste with Ctrl+V)",
+				"aria-label": "Attach image to general comment",
+			},
+		});
+		generalImgBtn.innerHTML = COMMENT_IMAGE_ICON_SVG;
+		generalImgBtn.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.generalFileInputEl?.click();
+		});
+
+		this.generalAddBtnEl = generalRowEl.createEl("button", {
 			cls: "slideflow-drawer-general-add-btn",
 			attr: {
 				type: "button",
@@ -198,10 +282,106 @@ export class ReviewDrawer {
 
 		this.updateHeaderAndFooter();
 		window.addEventListener("keydown", this.boundKeyHandler, true);
+		window.addEventListener("paste", this.boundPasteHandler, true);
 
 		if (options.focusGeneralInput) {
 			window.requestAnimationFrame(() => this.focusGeneralInput());
 		}
+	}
+
+	private handlePaste(evt: ClipboardEvent): void {
+		if (!this.isOpenFlag || this.confirmModal.isOpen()) return;
+		const dt = evt.clipboardData;
+		const imageFiles = extractClipboardImageFiles(dt);
+
+		if (imageFiles.length > 0) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			void this.attachGeneralImageFiles(imageFiles);
+			return;
+		}
+
+		// Electron native clipboard fallback (Windows Snipping Tool / raw DIB bitmaps)
+		const pngBuf = readElectronClipboardImagePng(dt);
+		if (pngBuf) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			void this.attachGeneralImageBuffer(pngBuf, "image/png");
+		}
+	}
+
+	private async attachGeneralImageFiles(files: File[]): Promise<void> {
+		for (const file of files) {
+			try {
+				const arrBuf = await file.arrayBuffer();
+				const buf = Buffer.from(arrBuf);
+				await this.attachGeneralImageBuffer(buf, file.type || "image/png");
+			} catch (err: any) {
+				const msg = err?.message || String(err);
+				new Notice(`SlideFlow image attach failed: ${msg}`);
+			}
+		}
+	}
+
+	private async attachGeneralImageBuffer(buffer: Buffer, mimeType: string): Promise<void> {
+		const attachment = await saveImageBufferToTemp(buffer, mimeType);
+		this.generalAttachedImages.push(attachment);
+		this.generalCreatedTempPaths.add(attachment.path);
+		this.renderGeneralAttachedImages();
+		this.updateGeneralAddButtonState();
+		this.focusGeneralInput();
+	}
+
+	private renderGeneralAttachedImages(): void {
+		if (!this.generalImagesStripEl) return;
+		this.generalImagesStripEl.empty();
+
+		if (this.generalAttachedImages.length === 0) {
+			this.generalImagesStripEl.style.display = "none";
+			return;
+		}
+
+		this.generalImagesStripEl.style.display = "flex";
+		for (const img of this.generalAttachedImages) {
+			const chip = this.generalImagesStripEl.createDiv({
+				cls: "slideflow-comment-image-thumb-wrap",
+				attr: {
+					title: `${img.fileName} (${Math.max(1, Math.round(img.sizeBytes / 1024))} KB)\n${img.path}`,
+				},
+			});
+
+			const imgEl = chip.createEl("img", {
+				cls: "slideflow-comment-image-thumb",
+				attr: { alt: img.fileName },
+			});
+			void readImageAsDataUrl(img.path, img.mimeType).then((dataUrl) => {
+				if (dataUrl && imgEl.isConnected) {
+					imgEl.src = dataUrl;
+				}
+			});
+
+			const removeBtn = chip.createEl("button", {
+				cls: "slideflow-comment-image-remove-btn",
+				text: "×",
+				attr: { type: "button", title: "Remove image", "aria-label": "Remove image" },
+			});
+			removeBtn.addEventListener("click", (evt) => {
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.generalAttachedImages = this.generalAttachedImages.filter((a) => a.id !== img.id);
+				if (this.generalCreatedTempPaths.has(img.path)) {
+					deleteTempImageSafe(img.path);
+					this.generalCreatedTempPaths.delete(img.path);
+				}
+				this.renderGeneralAttachedImages();
+				this.updateGeneralAddButtonState();
+			});
+		}
+	}
+
+	private hasGeneralDraft(): boolean {
+		const text = this.generalInputEl?.value.trim() || "";
+		return text.length > 0 || this.generalAttachedImages.length > 0;
 	}
 
 	public focusGeneralInput(): void {
@@ -220,25 +400,28 @@ export class ReviewDrawer {
 
 	private updateGeneralAddButtonState(): void {
 		if (!this.generalAddBtnEl || !this.generalInputEl) return;
-		this.generalAddBtnEl.disabled =
-			this.isSubmittingGeneral || this.generalInputEl.value.trim().length === 0;
+		this.generalAddBtnEl.disabled = this.isSubmittingGeneral || !this.hasGeneralDraft();
 	}
 
 	private async submitGeneralComment(): Promise<boolean> {
 		if (!this.generalInputEl || this.isSubmittingGeneral) return false;
 		const trimmed = this.generalInputEl.value.trim();
-		if (!trimmed) return false;
+		const imagesToSubmit = [...this.generalAttachedImages];
+		if (!trimmed && imagesToSubmit.length === 0) return false;
 
 		this.isSubmittingGeneral = true;
 		this.updateGeneralAddButtonState();
 		try {
-			const created = await this.callbacks.onAddGeneralComment(trimmed);
+			const created = await this.callbacks.onAddGeneralComment(trimmed, imagesToSubmit);
 			if (!created) return false;
 
 			if (this.generalInputEl) {
 				this.generalInputEl.value = "";
 				this.autoResizeGeneralInput();
 			}
+			this.generalAttachedImages = [];
+			this.generalCreatedTempPaths.clear();
+			this.renderGeneralAttachedImages();
 
 			if (!this.comments.some((c) => c.id === created.id)) {
 				this.comments = [...this.comments, created];
@@ -350,22 +533,16 @@ export class ReviewDrawer {
 			return;
 		}
 
-		const noteGroups = new Map<string, ReviewComment[]>();
-		const generalItems: ReviewComment[] = [];
-		for (const c of this.comments) {
-			if (isGeneralComment(c)) {
-				generalItems.push(c);
-				continue;
-			}
-			const arr = noteGroups.get(c.notePath) || [];
+		// Display newest comments first (most recently added comment appears at row 0)
+		const orderedGroupsMap = new Map<string, ReviewComment[]>();
+		for (let i = this.comments.length - 1; i >= 0; i--) {
+			const c = this.comments[i];
+			const groupKey = isGeneralComment(c) ? GENERAL_NOTE_PATH : c.notePath;
+			const arr = orderedGroupsMap.get(groupKey) || [];
 			arr.push(c);
-			noteGroups.set(c.notePath, arr);
+			orderedGroupsMap.set(groupKey, arr);
 		}
-
-		const orderedGroups: Array<[string, ReviewComment[]]> = Array.from(noteGroups.entries());
-		if (generalItems.length > 0) {
-			orderedGroups.push([GENERAL_NOTE_PATH, generalItems]);
-		}
+		const orderedGroups: Array<[string, ReviewComment[]]> = Array.from(orderedGroupsMap.entries());
 
 		for (const [notePath, items] of orderedGroups) {
 			const isGeneralGroup = notePath === GENERAL_NOTE_PATH;
@@ -508,10 +685,11 @@ export class ReviewDrawer {
 	private promptDeleteSelected(): void {
 		if (this.selectedIndex < 0 || this.selectedIndex >= this.flatRows.length) return;
 		const target = this.flatRows[this.selectedIndex].comment;
+		const baseText = target.commentText || "(Image attached)";
 		const preview =
-			target.commentText.length > 160
-				? target.commentText.slice(0, 160) + "…"
-				: target.commentText;
+			baseText.length > 160
+				? baseText.slice(0, 160) + "…"
+				: baseText;
 
 		this.confirmModal.open({
 			title: "Delete comment?",
@@ -591,7 +769,7 @@ export class ReviewDrawer {
 				evt.preventDefault();
 				evt.stopPropagation();
 				void (async () => {
-					if (this.generalInputEl && this.generalInputEl.value.trim().length > 0) {
+					if (this.hasGeneralDraft()) {
 						await this.submitGeneralComment();
 					}
 					if (this.comments.length > 0) {
@@ -685,6 +863,12 @@ export class ReviewDrawer {
 		if (!this.isOpenFlag && !this.backdropEl) return;
 		this.isOpenFlag = false;
 		window.removeEventListener("keydown", this.boundKeyHandler, true);
+		window.removeEventListener("paste", this.boundPasteHandler, true);
+		for (const p of this.generalCreatedTempPaths) {
+			deleteTempImageSafe(p);
+		}
+		this.generalCreatedTempPaths.clear();
+		this.generalAttachedImages = [];
 		if (this.backdropEl) {
 			this.backdropEl.remove();
 			this.backdropEl = null;
@@ -692,6 +876,9 @@ export class ReviewDrawer {
 		this.titleEl = null;
 		this.wipBadgeEl = null;
 		this.listEl = null;
+		this.generalBoxEl = null;
+		this.generalImagesStripEl = null;
+		this.generalFileInputEl = null;
 		this.generalInputEl = null;
 		this.generalAddBtnEl = null;
 		this.primaryBtnEl = null;

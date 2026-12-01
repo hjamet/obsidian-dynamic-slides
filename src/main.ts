@@ -2065,9 +2065,13 @@ export default class SlideFlowPlugin extends Plugin {
 		});
 
 		this.reviewDrawer = new ReviewDrawer(overlayEl, {
-			onAddGeneralComment: async (commentText: string) => {
+			onAddGeneralComment: async (
+				commentText: string,
+				images?: CommentImageAttachment[]
+			) => {
 				const trimmed = commentText.trim();
-				if (!trimmed) return null;
+				const imgs = images && images.length > 0 ? [...images] : undefined;
+				if (!trimmed && !imgs) return null;
 				const created = await this.reviewStore.addComment({
 					projectRootPath: this.sessionRootProjectPath,
 					notePath: GENERAL_NOTE_PATH,
@@ -2081,6 +2085,7 @@ export default class SlideFlowPlugin extends Plugin {
 					excerpt: "",
 					hadDiff: false,
 					commentText: trimmed,
+					images: imgs,
 				});
 				this.refreshAllActiveUI();
 				return created;

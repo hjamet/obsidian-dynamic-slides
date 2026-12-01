@@ -2781,8 +2781,51 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	border-top: 1px solid var(--background-modifier-border);
 	background: var(--background-primary);
 	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.slideflow-drawer-general-box.is-drag-over {
+	background: rgba(22, 163, 74, 0.08);
+	border-top-color: rgba(22, 163, 74, 0.55);
+}
+
+.slideflow-drawer-general-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.slideflow-drawer-general-row {
+	display: flex;
 	align-items: flex-end;
-	gap: 8px;
+	gap: 6px;
+}
+
+.slideflow-drawer-general-img-btn {
+	appearance: none;
+	-webkit-appearance: none;
+	flex-shrink: 0;
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	border-radius: 9px;
+	border: 1px solid var(--background-modifier-border) !important;
+	box-shadow: none !important;
+	background: var(--background-secondary) !important;
+	color: var(--text-muted) !important;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.slideflow-drawer-general-img-btn:hover {
+	background: var(--background-modifier-hover) !important;
+	border-color: rgba(22, 163, 74, 0.55) !important;
+	color: var(--text-normal) !important;
 }
 
 .slideflow-drawer-general-input {

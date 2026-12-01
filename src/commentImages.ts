@@ -18,6 +18,49 @@ export interface CommentImageAttachment {
 	sizeBytes: number;
 }
 
+export const COMMENT_IMAGE_ICON_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`;
+
+export function extractClipboardImageFiles(dt: DataTransfer | null | undefined): File[] {
+	const imageFiles: File[] = [];
+	if (dt?.items) {
+		for (let i = 0; i < dt.items.length; i++) {
+			const item = dt.items[i];
+			if (item.kind === "file" && item.type.startsWith("image/")) {
+				const f = item.getAsFile();
+				if (f) imageFiles.push(f);
+			}
+		}
+	}
+	if (imageFiles.length === 0 && dt?.files && dt.files.length > 0) {
+		for (let i = 0; i < dt.files.length; i++) {
+			const f = dt.files[i];
+			if (f.type.startsWith("image/")) {
+				imageFiles.push(f);
+			}
+		}
+	}
+	return imageFiles;
+}
+
+export function readElectronClipboardImagePng(dt: DataTransfer | null | undefined): Buffer | null {
+	const hasPlainText = Boolean(dt?.getData("text/plain"));
+	if (hasPlainText) return null;
+	try {
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		const electronMod = (window as any).require?.("electron");
+		const nativeImg = electronMod?.clipboard?.readImage?.();
+		if (nativeImg && !nativeImg.isEmpty()) {
+			const pngBuf: Buffer = nativeImg.toPNG();
+			if (pngBuf && pngBuf.length > 0) {
+				return pngBuf;
+			}
+		}
+	} catch {
+		// non-Electron or clipboard unavailable — let default paste proceed
+	}
+	return null;
+}
+
 const MIME_TO_EXT: Record<string, string> = {
 	"image/png": ".png",
 	"image/jpeg": ".jpg",
