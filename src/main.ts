@@ -3,6 +3,7 @@ import * as path from "path";
 import {
 	buildChildHeadingsHtml,
 	buildInlineDeletedHeadingHtml,
+	extractHeadingsFromMarkdown,
 	hasSubstantivePreamble,
 	isHeadingOnlySkippedSlide,
 	parseMarkdownSections,
@@ -35,6 +36,14 @@ import {
 	BlockHighlightTarget,
 	toggleMarkdownHighlightInSection,
 } from "./markdownHighlighter";
+import {
+	canArchiveSectionNode,
+	extractAndArchiveSlide,
+	formatLocalDateIso,
+	resolveSubnoteTargetFolder,
+	resolveUniqueSubnotePath,
+	sanitizeHeadingToFilename,
+} from "./slideArchiver";
 import {
 	CliSessionBatch,
 	GENERAL_NOTE_PATH,
@@ -214,6 +223,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private activeLoadedMarkdown: string = "";
 	private activeVaultModifyRef: EventRef | null = null;
 	private liveReloadTimerId: number | null = null;
+	private isArchivingSlide: boolean = false;
 
 	async onload() {
 		console.log("Loading SlideFlow plugin");
@@ -1219,6 +1229,7 @@ export default class SlideFlowPlugin extends Plugin {
 			currentSlideCommentsCount: currentSlideComments.length,
 			totalPendingCommentsCount: this.reviewStore.getCount(),
 			directCliEnabled: this.settings.directCliEnabled,
+			canArchiveCurrentSlide: canArchiveSectionNode(this.currentNode, this.flatNodes).canArchive,
 		});
 	}
 
@@ -1969,6 +1980,7 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeModal.onCommentTextClickCallback = () => this.openCommentModal(false);
 		this.activeModal.onCommentVoiceClickCallback = () => this.openCommentModal(true);
 		this.activeModal.onToggleHighlightClickCallback = () => void this.toggleMarkdownHighlight();
+		this.activeModal.onArchiveSlideClickCallback = () => void this.archiveCurrentSlide();
 		this.activeModal.onOpenQueueClickCallback = () => this.toggleReviewDrawer();
 		this.activeModal.onCopyOneShotClickCallback = () => void this.handleSlideCtrlEnter();
 		this.activeModal.onSelectionCommentCallback = (range: Range, startWithVoice: boolean) => {
@@ -2146,9 +2158,11 @@ export default class SlideFlowPlugin extends Plugin {
 			onOpenCommentText: () => this.openCommentModal(false),
 			onOpenCommentVoice: () => this.openCommentModal(true),
 			onToggleHighlight: () => void this.toggleMarkdownHighlight(),
+			onArchiveSlide: () => void this.archiveCurrentSlide(),
 			onToggleDiff: () => this.toggleDiffMode(),
 			onNextDiffSlide: () => this.jumpToNextDiffSlide(),
 			onPrevDiffSlide: () => this.jumpToPrevDiffSlide(),
+			onSlideStartOrPrev: () => this.handleSlideStartOrPrev(),
 			onToggleReviewDrawer: () => this.toggleReviewDrawer(),
 			onOpenGeneralComment: () => this.openReviewDrawerForGeneralComment(),
 			onCopyOneShot: () => void this.handleSlideCtrlEnter(),
@@ -2611,6 +2625,327 @@ export default class SlideFlowPlugin extends Plugin {
 				? "Highlight removed from note."
 				: "Highlight (==…==) saved to note."
 		);
+	}
+
+	private async ensureVaultFolderExists(folderPath: string): Promise<void> {
+		const norm = folderPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+		if (!norm) return;
+		const segments = norm.split("/");
+		let acc = "";
+		for (const seg of segments) {
+			acc = acc ? `${acc}/${seg}` : seg;
+			if (!this.app.vault.getAbstractFileByPath(acc)) {
+				const existsOnDisk = await this.app.vault.adapter.exists(acc);
+				if (!existsOnDisk) {
+					await this.app.vault.createFolder(acc);
+				}
+			}
+		}
+	}
+
+	private computeSlideKeyForNode(flatNodes: SectionNode[], targetNode: SectionNode): string | null {
+		const realFlatNodes = flatNodes.filter((n) => !n.isVirtualDeleted);
+		const hasHeadings = realFlatNodes.length > 1;
+		const targetNodes = hasHeadings ? realFlatNodes.slice(1) : realFlatNodes;
+		const keyOccurrences = new Map<string, number>();
+
+		for (const node of targetNodes) {
+			const normT = node.level === 0 ? "root" : normalizeTitle(node.title);
+			const baseKey = `L${node.level}:${normT}`;
+			const occ = (keyOccurrences.get(baseKey) || 0) + 1;
+			keyOccurrences.set(baseKey, occ);
+			const slideKey = occ === 1 ? baseKey : `${baseKey}#${occ}`;
+			if (node.id === targetNode.id) {
+				return slideKey;
+			}
+		}
+		return null;
+	}
+
+	private collectAllDescendants(node: SectionNode): SectionNode[] {
+		const out: SectionNode[] = [];
+		const visit = (children: SectionNode[]) => {
+			for (const ch of children) {
+				out.push(ch);
+				if (ch.children.length > 0) {
+					visit(ch.children);
+				}
+			}
+		};
+		visit(node.children);
+		return out;
+	}
+
+	/**
+	 * Immediately archives the current slide into a dedicated sub-note (`A` shortcut):
+	 * - Moves the heading section (and any nested subsections) into a clean new sub-note
+	 * - Replaces the section in the original note with ONLY `<hashes> [[<subnote>|<Original Heading>]]`
+	 * - Immediately validates/clears any unread diff for the new sub-note (and mirrors the archive
+	 *   into the parent note's unread baseline if present) so zero fake diffs appear.
+	 */
+	private async archiveCurrentSlide(): Promise<void> {
+		if (this.isArchivingSlide) return;
+		if (!this.activeModal || !this.currentNode || !this.activeSourcePath) return;
+
+		if (this.activeModal.isPdfZoomActive()) {
+			new Notice("Close PDF zoom (Esc) before archiving this slide.");
+			return;
+		}
+
+		const eligibility = canArchiveSectionNode(this.currentNode, this.flatNodes);
+		if (!eligibility.canArchive) {
+			new Notice(eligibility.reason || "Cannot archive this slide.");
+			return;
+		}
+
+		const abstractFile = this.app.vault.getAbstractFileByPath(this.activeSourcePath);
+		if (!(abstractFile instanceof TFile)) {
+			new Notice("Active note file not found.");
+			return;
+		}
+
+		this.isArchivingSlide = true;
+		try {
+			const freshMarkdown = await this.readFreshMarkdownForFile(abstractFile);
+			const freshLines = freshMarkdown.replace(/\r\n/g, "\n").split("\n");
+
+			let targetLineStart = this.currentNode.lineStart;
+			const expectedHeading = freshLines[targetLineStart]?.match(/^(#{1,6})\s+(.+?)\s*$/);
+			const expectedTitle = expectedHeading
+				? expectedHeading[2].replace(/\s+#+\s*$/, "").trim()
+				: "";
+			if (
+				!expectedHeading ||
+				expectedHeading[1].length !== this.currentNode.level ||
+				normalizeTitle(expectedTitle) !== normalizeTitle(this.currentNode.title)
+			) {
+				const freshHeadings = extractHeadingsFromMarkdown(freshMarkdown);
+				const normCurr = normalizeTitle(this.currentNode.title);
+				const relocated =
+					freshHeadings.find(
+						(h) =>
+							h.level === this.currentNode!.level &&
+							normalizeTitle(h.heading) === normCurr
+					) || freshHeadings.find((h) => normalizeTitle(h.heading) === normCurr);
+				if (!relocated) {
+					new Notice("Could not locate this slide heading in the note on disk.");
+					return;
+				}
+				targetLineStart = relocated.position.start.line;
+			}
+
+			const baseTitle = sanitizeHeadingToFilename(this.currentNode.title);
+			const targetFolder = resolveSubnoteTargetFolder(abstractFile.path);
+			await this.ensureVaultFolderExists(targetFolder);
+
+			const existingLowerPaths = new Set(
+				this.app.vault.getFiles().map((f) => normalizeVaultPath(f.path).toLowerCase())
+			);
+			const unique = resolveUniqueSubnotePath(targetFolder, baseTitle, (cand) => {
+				const normCand = normalizeVaultPath(cand);
+				return (
+					this.app.vault.getAbstractFileByPath(normCand) !== null ||
+					existingLowerPaths.has(normCand.toLowerCase())
+				);
+			});
+
+			const parentRelNoExt = normalizeVaultPath(abstractFile.path).replace(/\.md$/i, "");
+			const archiveRes = extractAndArchiveSlide({
+				markdown: freshMarkdown,
+				targetLineStart,
+				subnoteRelPathNoExt: unique.relPathNoExt,
+				parentRelPathNoExt: parentRelNoExt,
+				parentBasename: abstractFile.basename,
+				dateIso: formatLocalDateIso(),
+			});
+
+			if (
+				!archiveRes.ok ||
+				!archiveRes.subnoteMarkdown ||
+				!archiveRes.updatedOriginalMarkdown ||
+				!archiveRes.archivedHeadingLine
+			) {
+				new Notice(archiveRes.reason || "Could not archive this slide.");
+				return;
+			}
+
+			const prevNode = this.currentNode;
+			const prevFlatIdx = this.flatNodes.findIndex((n) => n.id === prevNode.id);
+			const prevDiffEnabled = this.diffEnabled;
+
+			const candidateHeadings: Array<{ level: number; title: string }> = [];
+			const slideDiff = this.activeDiffContext?.slideDiffs.get(prevNode.id);
+			if (slideDiff?.rawOldMarkdown) {
+				const firstOldLine =
+					slideDiff.rawOldMarkdown.replace(/\r\n/g, "\n").split("\n")[0] || "";
+				const oldHeadMatch = firstOldLine.match(/^(#{1,6})\s+(.+?)\s*$/);
+				if (oldHeadMatch) {
+					candidateHeadings.push({
+						level: oldHeadMatch[1].length,
+						title: oldHeadMatch[2].replace(/\s+#+\s*$/, "").trim(),
+					});
+				}
+			}
+			candidateHeadings.push({ level: prevNode.level, title: prevNode.title });
+
+			const descendants = this.collectAllDescendants(prevNode);
+			const movedChildSlideKeys: string[] = [];
+			const deletedChildItems: Array<{ slideKey: string; hash: string }> = [];
+			if (this.activeDiffContext) {
+				for (const desc of descendants) {
+					const descDiff = this.activeDiffContext.slideDiffs.get(desc.id);
+					if (!descDiff) continue;
+					if (desc.isVirtualDeleted) {
+						deletedChildItems.push({
+							slideKey: descDiff.slideKey,
+							hash: descDiff.currentHash,
+						});
+					} else {
+						movedChildSlideKeys.push(descDiff.slideKey);
+					}
+				}
+				const inlineDels =
+					this.activeDiffContext.inlineDeletedByParentId.get(prevNode.id) || [];
+				for (const del of inlineDels) {
+					deletedChildItems.push({ slideKey: del.slideKey, hash: del.hash });
+				}
+				for (const desc of descendants) {
+					const descInline =
+						this.activeDiffContext.inlineDeletedByParentId.get(desc.id) || [];
+					for (const del of descInline) {
+						deletedChildItems.push({ slideKey: del.slideKey, hash: del.hash });
+					}
+				}
+			}
+
+			if (this.activeModal.isMediaZoomActive()) {
+				this.activeModal.closeMediaZoom(false);
+			}
+
+			// Fail-Fast ordering: create sub-note first, then replace section in original note
+			await this.app.vault.create(unique.relPath, archiveRes.subnoteMarkdown);
+			this.activeLoadedMarkdown = archiveRes.updatedOriginalMarkdown;
+			await this.app.vault.modify(abstractFile, archiveRes.updatedOriginalMarkdown);
+
+			const parsed = parseMarkdownSections(archiveRes.updatedOriginalMarkdown);
+			const archivedNode =
+				parsed.flatNodes.find(
+					(n) =>
+						!n.isVirtualDeleted &&
+						n.lineStart === targetLineStart &&
+						n.level === prevNode.level
+				) || null;
+			const archivedSlideKey = archivedNode
+				? this.computeSlideKeyForNode(parsed.flatNodes, archivedNode)
+				: null;
+			const archivedSlideOwnMarkdown = archivedNode
+				? archivedNode.rawOwnMarkdown.replace(/\r\n/g, "\n").trim()
+				: archiveRes.archivedHeadingLine;
+
+			// Immediately validate the new sub-note (0-byte clean) & keep parent baseline synchronized
+			await this.baselinesStore.syncArchivedSlideInBaselines(
+				abstractFile.path,
+				unique.relPath,
+				{
+					candidateHeadings,
+					archivedHeadingLine: archiveRes.archivedHeadingLine,
+					archivedSlideKey,
+					archivedSlideOwnMarkdown,
+					movedChildSlideKeys,
+					deletedChildItems,
+				}
+			);
+
+			this.rootNode = parsed.root;
+			this.flatNodes = parsed.flatNodes;
+
+			const diffInit = await this.computeDiffForLoadedNote(
+				abstractFile.path,
+				archiveRes.updatedOriginalMarkdown,
+				this.flatNodes
+			);
+			this.activeDiffContext = diffInit.ctx;
+			this.diffEnabled = diffInit.ctx ? prevDiffEnabled : false;
+
+			const liveArchivedNode =
+				this.flatNodes.find(
+					(n) =>
+						!n.isVirtualDeleted &&
+						n.lineStart === targetLineStart &&
+						n.level === prevNode.level
+				) || null;
+
+			let targetNode: SectionNode | null = null;
+			let direction: "next" | "prev" | "jump" = "next";
+
+			if (liveArchivedNode && !this.isSkippedEmptySlide(liveArchivedNode)) {
+				targetNode = liveArchivedNode;
+				direction = "jump";
+			} else {
+				const anchorIdx = liveArchivedNode
+					? this.flatNodes.findIndex((n) => n.id === liveArchivedNode.id)
+					: Math.max(0, prevFlatIdx);
+				const minValidIdx = this.flatNodes.length > 1 ? 1 : 0;
+
+				for (let i = Math.max(minValidIdx, anchorIdx + 1); i < this.flatNodes.length; i++) {
+					if (!this.isSkippedEmptySlide(this.flatNodes[i])) {
+						targetNode = this.flatNodes[i];
+						direction = "next";
+						break;
+					}
+				}
+				if (!targetNode) {
+					for (
+						let i = Math.min(anchorIdx - 1, this.flatNodes.length - 1);
+						i >= minValidIdx;
+						i--
+					) {
+						if (!this.isSkippedEmptySlide(this.flatNodes[i])) {
+							targetNode = this.flatNodes[i];
+							direction = "prev";
+							break;
+						}
+					}
+				}
+				if (!targetNode) {
+					targetNode = this.flatNodes[0] || this.rootNode;
+					direction = "prev";
+				}
+			}
+
+			if (targetNode && this.activeModal) {
+				if (targetNode === liveArchivedNode) {
+					this.currentNode = targetNode;
+					await this.activeModal.refreshSlideInPlace(
+						targetNode,
+						this.activeSourcePath,
+						this.buildSlideRenderDecoration(targetNode)
+					);
+					this.updateSlideCounter();
+					this.refreshAllActiveUI();
+				} else {
+					await this.goToNode(targetNode, direction, "start");
+				}
+			}
+
+			new Notice(`Archived to "${unique.title}" (diff validated).`, 5000);
+		} catch (err: any) {
+			console.error("[SlideFlow] Failed archiving slide:", err);
+			new Notice(`SlideFlow archive failed: ${err?.message || String(err)}`, 8000);
+		} finally {
+			this.isArchivingSlide = false;
+		}
+	}
+
+	private handleSlideStartOrPrev() {
+		if (!this.activeModal) {
+			this.prevSlide("start");
+			return;
+		}
+		const returnedToTop = this.activeModal.returnToSlideStart();
+		if (!returnedToTop) {
+			this.prevSlide("start");
+		}
 	}
 
 	private jumpToNextDiffSlide() {

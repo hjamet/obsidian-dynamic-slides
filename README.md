@@ -1,6 +1,6 @@
 # Dynamic Section Slides for Obsidian
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](manifest.json)
+[![Version](https://img.shields.io/badge/version-2.20.0-blue.svg)](manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-v0.15.0%2B-purple.svg)](https://obsidian.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -45,12 +45,20 @@
 |:---|:---|:---|
 | `Right Arrow` / `Space` / `PageDown` | **Next Step / Slide** | Scrolls down if overflow exists; steps through media zoom; advances to next slide. |
 | `Left Arrow` / `Shift + Space` / `PageUp` | **Previous Step / Slide** | Reverses through media zoom; scrolls up; returns to previous slide. |
-| `Down Arrow` | **Fast Next Slide** | Skips intra-slide scroll and media zoom, jumping immediately to the next section. |
-| `Up Arrow` | **Fast Previous Slide** | Skips intra-slide scroll and media zoom, jumping immediately to the previous section. |
+| `Ctrl + Left Arrow` (`Cmd + ←`) | **Start of Slide / Previous Slide** | Returns smoothly to the very top of the current slide (resetting scroll, zoom, and reading focus), or jumps directly to the start of the previous slide if already at the top. |
+| `Ctrl + Right Arrow` / `Ctrl + Down Arrow` / `N` | **Next Unvalidated Diff** | Jumps directly to the next slide containing unvalidated diffs. |
+| `Ctrl + Up Arrow` | **Previous Unvalidated Diff** | Jumps to the previous slide containing unvalidated diffs. |
+| `Down Arrow` / `Up Arrow` | **Reading Focus / Table Row** | Steps focus across blocks (or table rows in Table Zoom); press `Tab`/`Enter` to focus and open links. |
+| `A` | **Archive Slide** | Immediately moves the current slide (and nested subsections) into a dedicated sub-note, replaces the section with `<hashes> [[<sub-note>\|<Original Heading>]]`, and validates the sub-note diff right away. |
+| `H` | **Highlight** | Toggles persistent `==highlight==` directly in the source Markdown note. |
+| `C` / `V` | **Text / Voice Comment** | Adds a text comment (`C`) or Faster-Whisper voice comment (`V`) on the current selection, block, or slide. |
+| `D` | **Toggle Diff View** | Toggles live AST diff rendering when unread diffs exist on the note. |
+| `R` / `Ctrl + I` | **Review Queue** | Toggles the review drawer (`R`) or jumps straight to adding a general comment (`Ctrl + I`). |
+| `Ctrl + Enter` | **Validate Diff / Export** | Validates the current slide's diff (and copies pending XML comments in clipboard mode). |
 | `+` / `=` / `NumPad +` | **Zoom In** | Increases slide font and display scale by +10% (up to 200%). |
 | `-` / `_` / `NumPad -` | **Zoom Out** | Decreases slide font and display scale by -10% (down to 70%). |
 | `0` / `NumPad 0` | **Reset Zoom** | Resets presentation scale to 100%. |
-| `Escape` | **Close Presentation** | Exits full-screen mode and focuses the active editor at the current section line. |
+| `Escape` | **Back / Close Presentation** | Closes active zoom/focus, pops back from a sub-note, or exits presentation mode and focuses the editor at the current section. |
 
 ---
 
@@ -113,6 +121,7 @@ npm run dev
 - `src/modal.ts`: Presentation overlay DOM, step state machine (scroll / zoom / advance), and bottom toolbars.
 - `src/renderer.ts`: Markdown rendering bridge with Mermaid SVG `viewBox` calculations and `iframe` styling.
 - `src/keyboard.ts`: Key event capture and navigation dispatcher.
+- `src/slideArchiver.ts`: Slide archiving (`A`), Obsidian-safe filename sanitization, sub-note creation formatting, and baseline synchronization.
 - `src/toc.ts`: Collapsible sidebar table of contents and active node indicator.
 - `styles.css`: CSS animations (`slideAnimNext`, `slideAnimPrev`, `slideAnimZoomIn`, `slideAnimZoomOut`), responsive layouts, and modal themes.
 

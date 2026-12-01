@@ -39,6 +39,7 @@ export interface CockpitBarState {
 	currentSlideCommentsCount: number;
 	totalPendingCommentsCount: number;
 	directCliEnabled: boolean;
+	canArchiveCurrentSlide: boolean;
 }
 
 export type InternalLinkVisualState = "normal" | "dirty" | "already-open";
@@ -72,6 +73,7 @@ export class PresentationModal extends Component {
 	public onCommentTextClickCallback?: () => void;
 	public onCommentVoiceClickCallback?: () => void;
 	public onToggleHighlightClickCallback?: () => void;
+	public onArchiveSlideClickCallback?: () => void;
 	public onOpenQueueClickCallback?: () => void;
 	public onCopyOneShotClickCallback?: () => void;
 	public onSelectionCommentCallback?: (range: Range, startWithVoice: boolean) => void;
@@ -92,6 +94,7 @@ export class PresentationModal extends Component {
 	private commentTextBtnEl: HTMLButtonElement;
 	private commentVoiceBtnEl: HTMLButtonElement;
 	private highlightBtnEl: HTMLButtonElement;
+	private archiveBtnEl: HTMLButtonElement;
 	private queueBtnEl: HTMLButtonElement;
 	private copyBtnEl: HTMLButtonElement;
 
@@ -186,7 +189,7 @@ export class PresentationModal extends Component {
 
 		this.diffToggleBtnEl = actionDockEl.createEl("button", {
 			cls: "slideflow-dock-btn slideflow-diff-btn",
-			attr: { type: "button", title: "Toggle diff view (D · Ctrl+←/→ or N prev/next diff)" }
+			attr: { type: "button", title: "Toggle diff view (D · Ctrl+→ or N next diff · Ctrl+← slide start / prev slide)" }
 		});
 		this.diffToggleBtnEl.innerHTML = `<span>Diff</span> <strong>D</strong>`;
 		this.diffToggleBtnEl.style.display = "none";
@@ -223,6 +226,17 @@ export class PresentationModal extends Component {
 		this.highlightBtnEl.addEventListener("click", (evt) => {
 			evt.stopPropagation();
 			this.onToggleHighlightClickCallback?.();
+		});
+
+		this.archiveBtnEl = actionDockEl.createEl("button", {
+			cls: "slideflow-dock-btn slideflow-archive-btn",
+			attr: { type: "button", title: "Archive current slide into a sub-note (A)" }
+		});
+		this.archiveBtnEl.innerHTML = `<span>Archive</span> <strong>A</strong>`;
+		this.archiveBtnEl.style.display = "none";
+		this.archiveBtnEl.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.onArchiveSlideClickCallback?.();
 		});
 
 		this.queueBtnEl = actionDockEl.createEl("button", {
@@ -1069,6 +1083,8 @@ export class PresentationModal extends Component {
 			this.commentTextBtnEl.removeClass("has-comments");
 		}
 
+		this.archiveBtnEl.style.display = state.canArchiveCurrentSlide ? "inline-flex" : "none";
+
 		if (state.totalPendingCommentsCount > 0) {
 			this.queueBtnEl.style.display = "inline-flex";
 			this.queueBtnEl.innerHTML = `<span>Queue (${state.totalPendingCommentsCount})</span> <strong>R</strong>`;
@@ -1290,6 +1306,66 @@ export class PresentationModal extends Component {
 		if (!this.contentEl) return;
 		const targetTop = this.contentEl.scrollTop - this.contentEl.clientHeight * 0.5;
 		this.animateScrollTo(targetTop, this.scrollDurationMs);
+	}
+
+	private getScrollTopTolerance(): number {
+		if (!this.contentEl) return 1;
+		const fontSizePx = parseFloat(window.getComputedStyle(this.contentEl).fontSize || "");
+		if (Number.isFinite(fontSizePx) && fontSizePx > 0) {
+			return Math.max(2, Math.round(fontSizePx * 0.25));
+		}
+		return 1;
+	}
+
+	/**
+	 * Handles `Ctrl+ArrowLeft`:
+	 * - If the current slide is past its start (media zoom active, scrolled down beyond tolerance,
+	 *   or reading-focus / focused-link active), returns smoothly to the very top of the current
+	 *   slide and returns `true`.
+	 * - If ALREADY at the top/start of the current slide (or already mid-animation returning to top),
+	 *   snaps to top and returns `false` so the caller jumps directly to the start of the previous slide.
+	 */
+	public returnToSlideStart(): boolean {
+		const topTolerance = this.getScrollTopTolerance();
+		const isZoomOpen = this.isMediaZoomActive() || this.activeZoomIndex >= 0;
+		const isAlreadyAnimatingToTop =
+			this.currentScrollAnimId !== null &&
+			this.currentScrollDirection === "up" &&
+			this.currentTargetTop <= topTolerance;
+		const isScrolledDown = Boolean(
+			this.contentEl &&
+				!isAlreadyAnimatingToTop &&
+				(this.contentEl.scrollTop > topTolerance ||
+					(this.currentScrollAnimId !== null && this.currentTargetTop > topTolerance))
+		);
+		const hasFocusPastStart = Boolean(this.readingFocusActive || this.hasFocusedLink());
+
+		if (!isZoomOpen && !isScrolledDown && !hasFocusPastStart) {
+			this.cancelScrollAnimation(false);
+			if (this.contentEl) {
+				this.contentEl.scrollTop = 0;
+			}
+			this.hasCompletedAllSteps = false;
+			return false;
+		}
+
+		this.hideSelectionToolbar();
+		this.clearHoveredBlock();
+		this.clearReadingFocus();
+		this.hasCompletedAllSteps = false;
+
+		if (isZoomOpen) {
+			this.closeMediaZoom(true);
+			this.activeZoomIndex = -1;
+		}
+
+		this.cancelScrollAnimation(false);
+		if (this.contentEl && this.contentEl.scrollTop > topTolerance) {
+			void this.animateScrollTo(0, Math.min(260, Math.round(this.scrollDurationMs * 0.35)));
+		} else if (this.contentEl) {
+			this.contentEl.scrollTop = 0;
+		}
+		return true;
 	}
 
 	private isMermaidElement(el: HTMLElement): boolean {

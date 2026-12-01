@@ -13,9 +13,11 @@ export interface KeyboardNavigatorCallbacks {
 	onOpenCommentText?: () => void;
 	onOpenCommentVoice?: () => void;
 	onToggleHighlight?: () => void;
+	onArchiveSlide?: () => void;
 	onToggleDiff?: () => void;
 	onNextDiffSlide?: () => void;
 	onPrevDiffSlide?: () => void;
+	onSlideStartOrPrev?: () => void;
 	onToggleReviewDrawer?: () => void;
 	onOpenGeneralComment?: () => void;
 	onCopyOneShot?: () => void;
@@ -180,7 +182,10 @@ export class KeyboardNavigator {
 			}
 		}
 
-		// Ctrl+Arrow / Cmd+Arrow -> Jump directly to next or previous diff slide
+		// Ctrl+Arrow / Cmd+Arrow:
+		// - Ctrl+Right / Ctrl+Down -> Jump directly to next unvalidated diff slide
+		// - Ctrl+Left              -> Return to start of current slide, or start of previous slide if already at start
+		// - Ctrl+Up                -> Jump to previous unvalidated diff slide
 		if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && !evt.shiftKey) {
 			if (
 				evt.code === "ArrowRight" ||
@@ -195,12 +200,15 @@ export class KeyboardNavigator {
 					return;
 				}
 			}
-			if (
-				evt.code === "ArrowLeft" ||
-				evt.key === "ArrowLeft" ||
-				evt.code === "ArrowUp" ||
-				evt.key === "ArrowUp"
-			) {
+			if (evt.code === "ArrowLeft" || evt.key === "ArrowLeft") {
+				if (this.callbacks.onSlideStartOrPrev) {
+					evt.preventDefault();
+					evt.stopPropagation();
+					this.callbacks.onSlideStartOrPrev();
+					return;
+				}
+			}
+			if (evt.code === "ArrowUp" || evt.key === "ArrowUp") {
 				if (this.callbacks.onPrevDiffSlide) {
 					evt.preventDefault();
 					evt.stopPropagation();
@@ -211,9 +219,19 @@ export class KeyboardNavigator {
 		}
 
 		// Single-key SlideFlow cockpit shortcuts (ONLY when no Ctrl/Meta/Alt modifier is pressed,
-		// so Ctrl+C / Ctrl+V / Ctrl+D keep their native OS/clipboard meaning!)
+		// so Ctrl+A / Ctrl+C / Ctrl+V / Ctrl+D keep their native OS/clipboard meaning!)
 		if (!evt.ctrlKey && !evt.metaKey && !evt.altKey) {
 			const lowerKey = evt.key.toLowerCase();
+
+			if (lowerKey === "a" && this.callbacks.onArchiveSlide) {
+				if (evt.repeat) {
+					return;
+				}
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.callbacks.onArchiveSlide();
+				return;
+			}
 
 			if (lowerKey === "c" && this.callbacks.onOpenCommentText) {
 				evt.preventDefault();
