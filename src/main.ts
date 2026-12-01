@@ -108,6 +108,13 @@ import {
 	isOrchestratorExpectingWakeup,
 	updateActiveOrchestratorMetadata,
 } from "./dreamInboxQueue";
+import { ensurePdfConverterScript } from "./pdfConverterScript";
+import {
+	getPdfPageForLine,
+	isPdfVaultPath,
+	PdfConversionResult,
+	PdfSlideCache,
+} from "./pdfSlideCache";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -139,6 +146,11 @@ export interface DocumentStackFrame {
 	rootNode: SectionNode;
 	diffContext: NoteDiffContext | null;
 	diffEnabled: boolean;
+	isPdf?: boolean;
+	pdfSha256?: string;
+	pdfLinePages?: number[];
+	pdfPageCount?: number;
+	pdfAssetsDir?: string | null;
 	readingFocusActive?: boolean;
 	readingFocusIndex?: number;
 	focusedLinkIndex?: number;
@@ -198,6 +210,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private slideCommentsRail: SlideCommentsRail | null = null;
 
 	private baselinesStore!: BaselinesStore;
+	private pdfSlideCache!: PdfSlideCache;
 	public reviewStore!: ReviewStore;
 	private voiceService!: VoiceDictationService;
 	private activeJobsTracker!: ActiveJobsTracker;
@@ -218,6 +231,13 @@ export default class SlideFlowPlugin extends Plugin {
 	private activeDiffContext: NoteDiffContext | null = null;
 	private diffEnabled: boolean = false;
 	private pendingCommentContext: ExtractedCommentContext | null = null;
+	private pendingCommentPdfPage: number | null = null;
+	private pendingCommentFromOriginalPdf: boolean = false;
+	private activeIsPdf: boolean = false;
+	private activePdfSha256: string = "";
+	private activePdfLinePages: number[] = [];
+	private activePdfPageCount: number = 0;
+	private activePdfAssetsDir: string | null = null;
 	private liveOwnedJobIds: Set<string> = new Set();
 	private unloaded: boolean = false;
 	private activeLoadedMarkdown: string = "";
@@ -231,6 +251,7 @@ export default class SlideFlowPlugin extends Plugin {
 
 		const pluginDir = this.manifest.dir || `.obsidian/plugins/${this.manifest.id}`;
 		this.baselinesStore = new BaselinesStore(this.app);
+		this.pdfSlideCache = new PdfSlideCache();
 		this.reviewStore = new ReviewStore(this.app, pluginDir);
 		this.activeJobsTracker = new ActiveJobsTracker(this.app, pluginDir);
 		this.activeJobsTracker.setProtectedBatchIdsProvider(() =>
@@ -308,6 +329,11 @@ export default class SlideFlowPlugin extends Plugin {
 			ensureDreamInboxSentinelScript(this.getPluginDirAbsPath());
 		} catch (err) {
 			console.warn("[SlideFlow] Failed materializing dream_inbox_sentinel.py on load:", err);
+		}
+		try {
+			ensurePdfConverterScript(this.getPluginDirAbsPath());
+		} catch (err) {
+			console.warn("[SlideFlow] Failed materializing pdf_to_markdown.py on load:", err);
 		}
 
 		this.quotaTracker = new QuotaTracker(() => this.settings.directCliCommand);
@@ -396,6 +422,9 @@ export default class SlideFlowPlugin extends Plugin {
 				this.dreamInboxWatcher.start();
 			}
 			void this.quotaTracker.refresh();
+			void this.pdfSlideCache.reloadIndex().catch((err) => {
+				console.warn("[SlideFlow] PDF cache index preload failed:", err);
+			});
 			void this.reviewStore
 				.loadFromDisk()
 				.then(() => this.activeJobsTracker.stripLegacyDashboardBlock())
@@ -501,6 +530,21 @@ export default class SlideFlowPlugin extends Plugin {
 				void this.dreamInboxWatcher.pollNow(true);
 			},
 		});
+
+		this.registerEvent(
+			this.app.workspace.on("file-menu", (menu, abstractFile) => {
+				if (abstractFile instanceof TFile && abstractFile.extension.toLowerCase() === "pdf") {
+					menu.addItem((item) => {
+						item
+							.setTitle("Open in SlideFlow (Slides & Diffs)")
+							.setIcon("presentation")
+							.onClick(() => {
+								void this.startPresentationForPdfFile(abstractFile);
+							});
+					});
+				}
+			})
+		);
 	}
 
 	onunload() {
@@ -1185,6 +1229,80 @@ export default class SlideFlowPlugin extends Plugin {
 		return entries.map((e) => e.html).join("\n");
 	}
 
+	private resetActivePdfState(): void {
+		this.activeIsPdf = false;
+		this.activePdfSha256 = "";
+		this.activePdfLinePages = [];
+		this.activePdfPageCount = 0;
+		this.activePdfAssetsDir = null;
+	}
+
+	private applyActivePdfState(conv: PdfConversionResult): void {
+		this.activeIsPdf = true;
+		this.activePdfSha256 = conv.sha256;
+		this.activePdfLinePages = conv.linePages;
+		this.activePdfPageCount = conv.pageCount;
+		this.activePdfAssetsDir = conv.assetsDir;
+	}
+
+	private getCurrentSlidePdfPage(): number | null {
+		if (!this.activeIsPdf) return null;
+		return getPdfPageForLine(
+			this.activePdfLinePages,
+			this.currentNode?.lineStart ?? 0,
+			this.activePdfPageCount
+		);
+	}
+
+	private async syncValidatedPdfCacheStateIfClean(): Promise<void> {
+		if (!this.activeIsPdf || !this.activeSourcePath || !this.activePdfSha256) return;
+		if (this.baselinesStore.hasUnreadBaseline(this.activeSourcePath)) return;
+		const abstractFile = this.app.vault.getAbstractFileByPath(this.activeSourcePath);
+		if (!(abstractFile instanceof TFile)) return;
+		await this.pdfSlideCache
+			.recordPdfValidatedState(abstractFile, this.activePdfSha256, this.activeLoadedMarkdown)
+			.catch((err) => console.error("[SlideFlow] Failed updating validated PDF cache index:", err));
+	}
+
+	private async toggleOriginalPdfView(explicitPage?: number): Promise<void> {
+		if (!this.activeModal || !this.activeIsPdf || !this.activeSourcePath) return;
+
+		if (this.activeModal.isOriginalPdfToggleActive() && explicitPage === undefined) {
+			this.activeModal.closeMediaZoom(true);
+			this.updateCockpitUI();
+			return;
+		}
+
+		const page =
+			typeof explicitPage === "number" && explicitPage >= 1
+				? Math.min(Math.max(1, this.activePdfPageCount || explicitPage), Math.floor(explicitPage))
+				: this.getCurrentSlidePdfPage() ?? 1;
+		const abstractFile = this.app.vault.getAbstractFileByPath(this.activeSourcePath);
+		const displayTitle =
+			abstractFile instanceof TFile
+				? abstractFile.name
+				: this.activeSourcePath.split("/").pop() || "PDF";
+
+		await this.activeModal.openVaultPdfZoom(
+			this.activeSourcePath,
+			`#page=${page}`,
+			displayTitle,
+			this.activeSourcePath,
+			false,
+			false,
+			{
+				isOriginalPdfToggle: true,
+				pageCount: this.activePdfPageCount,
+				onSwitchToSlides: () => {
+					void this.toggleOriginalPdfView();
+				},
+				onCommentText: () => this.openCommentModal(false),
+				onCommentVoice: () => this.openCommentModal(true),
+			}
+		);
+		this.updateCockpitUI();
+	}
+
 	private buildSlideRenderDecoration(node: SectionNode): SlideRenderDecoration {
 		let overrideMarkdown: string | undefined = undefined;
 		const slideDiff = this.activeDiffContext?.slideDiffs.get(node.id);
@@ -1206,7 +1324,10 @@ export default class SlideFlowPlugin extends Plugin {
 			overrideMarkdown = parts.join("\n\n");
 		}
 
-		return { overrideMarkdown };
+		return {
+			overrideMarkdown,
+			pdfAssetsDir: this.activeIsPdf ? this.activePdfAssetsDir : null,
+		};
 	}
 
 	private updateCockpitUI() {
@@ -1229,7 +1350,12 @@ export default class SlideFlowPlugin extends Plugin {
 			currentSlideCommentsCount: currentSlideComments.length,
 			totalPendingCommentsCount: this.reviewStore.getCount(),
 			directCliEnabled: this.settings.directCliEnabled,
-			canArchiveCurrentSlide: canArchiveSectionNode(this.currentNode, this.flatNodes).canArchive,
+			canArchiveCurrentSlide:
+				!this.activeIsPdf && canArchiveSectionNode(this.currentNode, this.flatNodes).canArchive,
+			isPdfDocument: this.activeIsPdf,
+			isOriginalPdfOpen: this.activeModal.isOriginalPdfToggleActive(),
+			currentPdfPage: this.getCurrentSlidePdfPage(),
+			totalPdfPages: this.activeIsPdf ? this.activePdfPageCount : null,
 		});
 	}
 
@@ -1263,9 +1389,17 @@ export default class SlideFlowPlugin extends Plugin {
 				decoded = href;
 			}
 			const targetFile = this.resolveLinkTargetFile(decoded, this.activeSourcePath);
-			if (!targetFile || targetFile.extension.toLowerCase() !== "md") return "normal";
+			if (!targetFile) return "normal";
+			const ext = targetFile.extension.toLowerCase();
+			if (ext !== "md" && ext !== "pdf") return "normal";
 			if (this.isLinkAlreadyOpenInStack(targetFile.path, decoded)) {
 				return "already-open";
+			}
+			if (ext === "pdf") {
+				return this.baselinesStore.hasUnreadBaseline(targetFile.path) ||
+					this.pdfSlideCache.hasFastDiskChange(targetFile)
+					? "dirty"
+					: "normal";
 			}
 			return this.baselinesStore.hasUnreadBaseline(targetFile.path) ? "dirty" : "normal";
 		});
@@ -1360,14 +1494,39 @@ export default class SlideFlowPlugin extends Plugin {
 		const abstractFile = this.app.vault.getAbstractFileByPath(this.activeSourcePath);
 		if (!(abstractFile instanceof TFile)) return;
 
-		const freshMarkdown = await this.readFreshMarkdownForFile(abstractFile);
-		if (!this.activeModal || abstractFile.path !== this.activeSourcePath) return;
-		if (freshMarkdown === this.activeLoadedMarkdown) return;
+		let freshMarkdown: string;
+		if (this.activeIsPdf && abstractFile.extension.toLowerCase() === "pdf") {
+			await this.baselinesStore.reload().catch((err) => {
+				console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+			});
+			try {
+				const conv = await this.pdfSlideCache.prepareVaultPdf(
+					this.app,
+					abstractFile,
+					this.getPluginDirAbsPath(),
+					this.baselinesStore
+				);
+				if (!this.activeModal || abstractFile.path !== this.activeSourcePath) return;
+				if (conv.sha256 === this.activePdfSha256 && conv.markdown === this.activeLoadedMarkdown) {
+					return;
+				}
+				this.applyActivePdfState(conv);
+				freshMarkdown = conv.markdown;
+			} catch (err: any) {
+				console.error("[SlideFlow] Failed live-reloading updated PDF:", err);
+				new Notice(`SlideFlow PDF reload error: ${err?.message || String(err)}`, 7000);
+				return;
+			}
+		} else {
+			freshMarkdown = await this.readFreshMarkdownForFile(abstractFile);
+			if (!this.activeModal || abstractFile.path !== this.activeSourcePath) return;
+			if (freshMarkdown === this.activeLoadedMarkdown) return;
+			await this.baselinesStore.reload().catch((err) => {
+				console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+			});
+		}
 
 		this.activeLoadedMarkdown = freshMarkdown;
-		await this.baselinesStore.reload().catch((err) => {
-			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
-		});
 
 		const parsed = parseMarkdownSections(freshMarkdown);
 		const prevNode = this.currentNode;
@@ -1693,13 +1852,16 @@ export default class SlideFlowPlugin extends Plugin {
 			return "none";
 		}
 
-		await this.baselinesStore.markSlidesSeen(
+		const markRes = await this.baselinesStore.markSlidesSeen(
 			this.activeSourcePath,
 			itemsToMark,
 			ctx.dirtySlideKeys,
 			ctx.currentHashesByKey,
 			null
 		);
+		if (this.activeIsPdf && markRes.purgedNote) {
+			await this.syncValidatedPdfCacheStateIfClean();
+		}
 
 		const markedKeys = new Set(itemsToMark.map((i) => i.slideKey));
 		const markedInlineIds = new Set(inlineDels.map((d) => d.id));
@@ -1822,6 +1984,9 @@ export default class SlideFlowPlugin extends Plugin {
 
 		if (this.activeSourcePath) {
 			await this.baselinesStore.markEntireNoteRead(this.activeSourcePath);
+			if (this.activeIsPdf) {
+				await this.syncValidatedPdfCacheStateIfClean();
+			}
 		}
 
 		const prevNode = this.currentNode;
@@ -1880,23 +2045,37 @@ export default class SlideFlowPlugin extends Plugin {
 
 	private async startPresentation() {
 		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (!view) {
-			new Notice("No active Markdown note for SlideFlow.");
+		if (view && view.file) {
+			const file = view.file;
+			const markdownText = await this.readFreshMarkdownForFile(file, view);
+			if (!markdownText.trim()) {
+				new Notice("Empty note: cannot start SlideFlow.");
+				return;
+			}
+			const cursorLine = view.getMode() === "source" ? view.editor.getCursor().line : 0;
+			await this.openPresentationSession({
+				file,
+				markdownText,
+				cursorLine,
+				pdfConv: null,
+			});
 			return;
 		}
 
-		const file = view.file;
-		if (!file) {
-			new Notice("File not found.");
+		const activeFile = this.app.workspace.getActiveFile();
+		if (activeFile instanceof TFile && activeFile.extension.toLowerCase() === "pdf") {
+			await this.startPresentationForPdfFile(activeFile);
 			return;
 		}
 
-		const markdownText = await this.readFreshMarkdownForFile(file, view);
-		if (!markdownText.trim()) {
-			new Notice("Empty note: cannot start SlideFlow.");
+		new Notice("No active Markdown note or PDF file for SlideFlow.");
+	}
+
+	private async startPresentationForPdfFile(file: TFile, initialSubpath: string = ""): Promise<void> {
+		if (this.activeModal) {
+			await this.openVaultPdfAsSubDocument(file, initialSubpath, true);
 			return;
 		}
-		this.activeLoadedMarkdown = markdownText;
 
 		await Promise.all([
 			this.baselinesStore.reload().catch((err) => {
@@ -1910,6 +2089,83 @@ export default class SlideFlowPlugin extends Plugin {
 					console.error("[SlideFlow] Failed reading pending_reviews.json:", err);
 				}),
 		]);
+
+		let statusNotice: Notice | null = null;
+		const hideStatusNotice = () => {
+			if (statusNotice) {
+				statusNotice.hide();
+				statusNotice = null;
+			}
+		};
+		let conv: PdfConversionResult;
+		try {
+			conv = await this.pdfSlideCache.prepareVaultPdf(
+				this.app,
+				file,
+				this.getPluginDirAbsPath(),
+				this.baselinesStore,
+				(msg) => {
+					hideStatusNotice();
+					statusNotice = new Notice(msg, 0);
+				}
+			);
+		} catch (err: any) {
+			hideStatusNotice();
+			console.error("[SlideFlow] PDF conversion failed:", err);
+			new Notice(`SlideFlow PDF error: ${err?.message || String(err)}`, 9000);
+			return;
+		}
+		hideStatusNotice();
+
+		if (!conv.markdown.trim()) {
+			new Notice("PDF conversion produced empty Markdown.");
+			return;
+		}
+
+		await this.openPresentationSession({
+			file,
+			markdownText: conv.markdown,
+			cursorLine: 0,
+			pdfConv: conv,
+			skipStoreReload: true,
+			initialSubpath,
+		});
+	}
+
+	private async openPresentationSession(opts: {
+		file: TFile;
+		markdownText: string;
+		cursorLine: number;
+		pdfConv: PdfConversionResult | null;
+		skipStoreReload?: boolean;
+		initialSubpath?: string;
+	}): Promise<void> {
+		const { file, markdownText, cursorLine, pdfConv, skipStoreReload, initialSubpath } = opts;
+
+		if (pdfConv) {
+			this.applyActivePdfState(pdfConv);
+		} else {
+			this.resetActivePdfState();
+		}
+		this.activeLoadedMarkdown = markdownText;
+
+		if (!skipStoreReload) {
+			await Promise.all([
+				this.baselinesStore.reload().catch((err) => {
+					console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+					new Notice(`SlideFlow: failed reading baselines (${err.message})`);
+				}),
+				this.pdfSlideCache.reloadIndex().catch((err) => {
+					console.warn("[SlideFlow] Failed reading PDF cache index:", err);
+				}),
+				this.reviewStore
+					.loadFromDisk()
+					.then(() => this.reconcileOrphanWipBatches())
+					.catch((err) => {
+						console.error("[SlideFlow] Failed reading pending_reviews.json:", err);
+					}),
+			]);
+		}
 
 		void this.voiceService.prewarmServer();
 
@@ -1926,7 +2182,6 @@ export default class SlideFlowPlugin extends Plugin {
 
 		this.rootNode = parsed.root;
 		this.flatNodes = parsed.flatNodes;
-		const cursorLine = view.getMode() === "source" ? view.editor.getCursor().line : 0;
 		const hasPreamble =
 			this.flatNodes.length > 1 &&
 			hasSubstantivePreamble(markdownText, this.flatNodes[1].lineStart);
@@ -1939,6 +2194,9 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeDiffContext = diffInit.ctx;
 		this.diffEnabled = diffInit.autoEnable;
 		this.currentNode = this.resolveNavigableTarget(this.currentNode) || this.currentNode || this.rootNode;
+		if (this.activeIsPdf && !diffInit.ctx) {
+			await this.syncValidatedPdfCacheStateIfClean();
+		}
 
 		this.activeModal = new PresentationModal(
 			this.app,
@@ -1977,6 +2235,13 @@ export default class SlideFlowPlugin extends Plugin {
 		};
 		this.activeModal.onToggleDiffClickCallback = () => this.toggleDiffMode();
 		this.activeModal.onValidateAllDiffsClickCallback = () => void this.validateAllNoteDiffs();
+		this.activeModal.onToggleOriginalPdfClickCallback = () => void this.toggleOriginalPdfView();
+		this.activeModal.onOpenZoomedPdfAsSlidesCallback = (pdfVaultPath: string) => {
+			const pdfFile = this.app.vault.getAbstractFileByPath(pdfVaultPath);
+			if (pdfFile instanceof TFile) {
+				void this.openVaultPdfAsSubDocument(pdfFile, "", false);
+			}
+		};
 		this.activeModal.onCommentTextClickCallback = () => this.openCommentModal(false);
 		this.activeModal.onCommentVoiceClickCallback = () => this.openCommentModal(true);
 		this.activeModal.onToggleHighlightClickCallback = () => void this.toggleMarkdownHighlight();
@@ -1995,9 +2260,11 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeModal.onMediaZoomOpenedCallback = () => {
 			this.slideCommentsRail?.hidePopoverImmediate();
 			this.slideCommentsRail?.setHoveredBlock(null);
+			this.updateCockpitUI();
 			this.applyCurrentSlideHighlights();
 		};
 		this.activeModal.onMediaZoomClosedCallback = () => {
+			this.updateCockpitUI();
 			this.slideCommentsRail?.positionRail();
 		};
 		this.activeModal.onHoveredBlockChangeCallback = (blockEl: HTMLElement | null) => {
@@ -2059,6 +2326,8 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 			onClose: () => {
 				this.pendingCommentContext = null;
+				this.pendingCommentPdfPage = null;
+				this.pendingCommentFromOriginalPdf = false;
 				this.activeModal?.setActiveCommentBlock(null);
 				this.slideCommentsRail?.trackLayoutTransition(420);
 			},
@@ -2164,6 +2433,7 @@ export default class SlideFlowPlugin extends Plugin {
 			onOpenCommentVoice: () => this.openCommentModal(true),
 			onToggleHighlight: () => void this.toggleMarkdownHighlight(),
 			onArchiveSlide: () => void this.archiveCurrentSlide(),
+			onToggleOriginalPdf: () => void this.toggleOriginalPdfView(),
 			onToggleDiff: () => this.toggleDiffMode(),
 			onNextDiffSlide: () => this.jumpToNextDiffSlide(),
 			onPrevDiffSlide: () => this.jumpToPrevDiffSlide(),
@@ -2180,6 +2450,16 @@ export default class SlideFlowPlugin extends Plugin {
 		});
 		this.keyboardNav.attach();
 		this.attachLiveVaultWatcher();
+
+		if (this.activeIsPdf && initialSubpath) {
+			const pageMatch = initialSubpath.match(/page=(\d+)/i);
+			if (pageMatch) {
+				const targetPage = parseInt(pageMatch[1], 10);
+				if (!Number.isNaN(targetPage) && targetPage >= 1) {
+					await this.toggleOriginalPdfView(targetPage);
+				}
+			}
+		}
 	}
 
 	private handleTabKey(shiftKey: boolean): boolean {
@@ -2445,6 +2725,10 @@ export default class SlideFlowPlugin extends Plugin {
 	 */
 	private async toggleMarkdownHighlight(explicitRange?: Range | null): Promise<void> {
 		if (!this.activeModal || !this.currentNode || !this.activeSourcePath) return;
+		if (this.activeIsPdf) {
+			new Notice("Persistent ==highlight== is only available for Markdown notes (use Comment C / Voice V on PDF slides).");
+			return;
+		}
 		if (this.currentNode.isVirtualDeleted) {
 			new Notice("Cannot highlight a deleted section.");
 			return;
@@ -2691,6 +2975,10 @@ export default class SlideFlowPlugin extends Plugin {
 	private async archiveCurrentSlide(): Promise<void> {
 		if (this.isArchivingSlide) return;
 		if (!this.activeModal || !this.currentNode || !this.activeSourcePath) return;
+		if (this.activeIsPdf) {
+			new Notice("Slides generated from a PDF cannot be archived into Markdown sub-notes.");
+			return;
+		}
 
 		if (this.activeModal.isPdfZoomActive()) {
 			new Notice("Close PDF zoom (Esc) before archiving this slide.");
@@ -3017,6 +3305,11 @@ export default class SlideFlowPlugin extends Plugin {
 			this.currentNode.id
 		);
 
+		const isOriginalPdfView = this.activeModal.isOriginalPdfToggleActive();
+		const livePdfPage = this.activeModal.isPdfZoomActive()
+			? this.activeModal.getVisiblePdfPageNumber() ?? this.getCurrentSlidePdfPage()
+			: this.getCurrentSlidePdfPage();
+
 		const activeRange = explicitRange ?? this.activeModal.getActiveSelectionRange();
 		let extracted: ExtractedCommentContext | null = null;
 		let highlightRange: Range | null = null;
@@ -3033,6 +3326,11 @@ export default class SlideFlowPlugin extends Plugin {
 				activeContainer
 			);
 			if (extracted) {
+				if (isOriginalPdfView) {
+					extracted.scopeLabel = livePdfPage
+						? `Original PDF · Page ${livePdfPage} · Selection`
+						: "Original PDF · Selection";
+				}
 				highlightRange = activeRange;
 				this.activeModal.hideSelectionToolbar(true);
 				window.getSelection()?.removeAllRanges();
@@ -3061,7 +3359,8 @@ export default class SlideFlowPlugin extends Plugin {
 						this.activeSourcePath,
 						this.currentNode.title,
 						this.activeModal.getActiveZoomIndex(),
-						this.currentNode.rawOwnMarkdown
+						this.currentNode.rawOwnMarkdown,
+						{ page: livePdfPage, isOriginalPdfView }
 					);
 				}
 			}
@@ -3103,6 +3402,8 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeModal.clearHoveredBlock();
 		this.activeModal.setActiveCommentBlock(activeTargetBlock);
 		this.pendingCommentContext = extracted;
+		this.pendingCommentPdfPage = this.activeIsPdf || this.activeModal.isPdfZoomActive() ? livePdfPage : null;
+		this.pendingCommentFromOriginalPdf = isOriginalPdfView;
 
 		const existingComments = this.reviewStore.getForSlide(
 			this.activeSourcePath,
@@ -3154,6 +3455,7 @@ export default class SlideFlowPlugin extends Plugin {
 				stackDepth: this.documentStack.length,
 				lineStart: this.currentNode.lineStart + 1,
 				lineEnd: this.currentNode.lineEnd + 1,
+				pdfPage: this.pendingCommentPdfPage ?? undefined,
 				scopeType: ctx?.scopeType || "viewport",
 				scopeLabel: ctx?.scopeLabel || "Slide",
 				contextKey: ctx?.contextKey,
@@ -3167,7 +3469,9 @@ export default class SlideFlowPlugin extends Plugin {
 				images: images && images.length > 0 ? images : undefined,
 			});
 
-			await this.markCurrentSlideDiffRead(false);
+			if (!this.pendingCommentFromOriginalPdf) {
+				await this.markCurrentSlideDiffRead(false);
+			}
 
 			const imgSuffix = images && images.length > 0 ? ` + ${images.length} img` : "";
 			const baseText = commentText || "(Image attached)";
@@ -3176,6 +3480,8 @@ export default class SlideFlowPlugin extends Plugin {
 		}
 
 		this.pendingCommentContext = null;
+		this.pendingCommentPdfPage = null;
+		this.pendingCommentFromOriginalPdf = false;
 		this.refreshAllActiveUI();
 	}
 
@@ -4108,7 +4414,7 @@ export default class SlideFlowPlugin extends Plugin {
 				decodedPath = decodedPath.replace(/^\/([a-zA-Z]:)/, "$1").replace(/\//g, "\\");
 			}
 
-			// If this local PDF lives inside the vault, open it through Obsidian's native PDF.js viewer!
+			// If this local PDF lives inside the vault, open it as SlideFlow slides with cached diffs & Original PDF toggle!
 			const vaultBase = this.reviewStore.getVaultBasePath();
 			if (vaultBase) {
 				const rel = path.relative(vaultBase, decodedPath);
@@ -4116,12 +4422,7 @@ export default class SlideFlowPlugin extends Plugin {
 					const vaultRel = rel.replace(/\\/g, "/");
 					const vaultFile = this.app.vault.getAbstractFileByPath(vaultRel);
 					if (vaultFile instanceof TFile && vaultFile.extension.toLowerCase() === "pdf") {
-						await this.activeModal.openVaultPdfZoom(
-							vaultFile.path,
-							hashPart,
-							vaultFile.name,
-							this.activeSourcePath
-						);
+						await this.openVaultPdfAsSubDocument(vaultFile, hashPart, false);
 						return;
 					}
 				}
@@ -4131,6 +4432,211 @@ export default class SlideFlowPlugin extends Plugin {
 		} catch (err: any) {
 			console.error("[SlideFlow] Failed opening local PDF:", err);
 			new Notice(`SlideFlow PDF error: ${err?.message || String(err)}`);
+		}
+	}
+
+	/**
+	 * Opens any vault PDF inside SlideFlow as virtual Markdown slides (zero `.md` note in vault),
+	 * preserving the parent document on `documentStack` so `Esc` returns cleanly, loading cached diffs
+	 * automatically, and optionally opening the Original PDF overlay on `#page=N` or jumping to `#Section`.
+	 */
+	private async openVaultPdfAsSubDocument(
+		targetFile: TFile,
+		subpath: string = "",
+		allowAncestorJump: boolean = false
+	): Promise<void> {
+		if (!this.activeModal) {
+			await this.startPresentationForPdfFile(targetFile, subpath);
+			return;
+		}
+		const decodedRef = subpath ? `${targetFile.path}${subpath}` : targetFile.path;
+		if (!allowAncestorJump && this.isLinkAlreadyOpenInStack(targetFile.path, decodedRef)) {
+			return;
+		}
+
+		// Same PDF already active: handle `#page=N` or `#Section` anchor directly
+		if (normalizeVaultPath(targetFile.path) === normalizeVaultPath(this.activeSourcePath)) {
+			const cleanSub = subpath.replace(/^#/, "").trim();
+			if (!cleanSub) return;
+			const pageMatch = cleanSub.match(/^page=(\d+)/i);
+			if (pageMatch) {
+				const pNum = parseInt(pageMatch[1], 10);
+				if (!Number.isNaN(pNum) && pNum >= 1) {
+					await this.toggleOriginalPdfView(pNum);
+				}
+				return;
+			}
+			const anchorQuery = cleanSub.toLowerCase();
+			const match =
+				this.flatNodes.find((n) => {
+					const titleLower = n.title.toLowerCase().trim();
+					return (
+						titleLower === anchorQuery ||
+						titleLower.replace(/^[#\s\d.\-_]+/, "") === anchorQuery.replace(/^[#\s\d.\-_]+/, "") ||
+						titleLower.includes(anchorQuery) ||
+						anchorQuery.includes(titleLower)
+					);
+				}) || null;
+			if (match) {
+				if (this.activeModal.isMediaZoomActive()) {
+					this.activeModal.closeMediaZoom(false);
+				}
+				await this.goToNode(match, "jump", "start");
+			}
+			return;
+		}
+
+		await this.baselinesStore.reload().catch((err) => {
+			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
+		});
+
+		let statusNotice: Notice | null = null;
+		const hideStatusNotice = () => {
+			if (statusNotice) {
+				statusNotice.hide();
+				statusNotice = null;
+			}
+		};
+		let conv: PdfConversionResult;
+		try {
+			conv = await this.pdfSlideCache.prepareVaultPdf(
+				this.app,
+				targetFile,
+				this.getPluginDirAbsPath(),
+				this.baselinesStore,
+				(msg) => {
+					hideStatusNotice();
+					statusNotice = new Notice(msg, 0);
+				}
+			);
+		} catch (err: any) {
+			hideStatusNotice();
+			console.error("[SlideFlow] Failed converting vault PDF to slides:", err);
+			new Notice(`SlideFlow PDF error: ${err?.message || String(err)}`, 9000);
+			return;
+		}
+		hideStatusNotice();
+
+		if (!this.activeModal) return;
+
+		const currentFile = this.app.vault.getAbstractFileByPath(this.activeSourcePath);
+		const activeFileBasename =
+			currentFile instanceof TFile
+				? currentFile.basename
+				: this.activeSourcePath.split("/").pop()?.replace(/\.(md|pdf)$/i, "") || "Main note";
+
+		if (this.currentNode && this.rootNode) {
+			this.finalizeCommentValidatedNode(this.currentNode);
+			this.documentStack.push({
+				filePath: this.activeSourcePath,
+				fileTitle: activeFileBasename,
+				currentNode: this.currentNode,
+				flatNodes: this.flatNodes,
+				rootNode: this.rootNode,
+				diffContext: this.activeDiffContext,
+				diffEnabled: this.diffEnabled,
+				isPdf: this.activeIsPdf,
+				pdfSha256: this.activePdfSha256,
+				pdfLinePages: this.activePdfLinePages,
+				pdfPageCount: this.activePdfPageCount,
+				pdfAssetsDir: this.activePdfAssetsDir,
+				readingFocusActive: this.activeModal.isReadingFocusActive(),
+				readingFocusIndex: this.activeModal.getReadingFocusIndex(),
+				focusedLinkIndex: this.activeModal.getFocusedLinkIndex(),
+				zoomIndex:
+					this.activeModal.isMediaZoomActive() && !this.activeModal.isPdfZoomActive()
+						? this.activeModal.getActiveZoomIndex()
+						: -1,
+				zoomTableRowIndex: this.activeModal.isTableZoomActive()
+					? this.activeModal.getZoomTableRowIndex()
+					: -1,
+			});
+		}
+
+		this.applyActivePdfState(conv);
+		this.activeLoadedMarkdown = conv.markdown;
+		this.activeSourcePath = targetFile.path;
+
+		const parsed = parseMarkdownSections(conv.markdown);
+		this.rootNode = parsed.root;
+		this.flatNodes = parsed.flatNodes;
+
+		let initialNode: SectionNode | null = null;
+		let openOriginalPage: number | null = null;
+		const cleanSub = subpath.replace(/^#/, "").trim();
+		if (cleanSub) {
+			const pageMatch = cleanSub.match(/^page=(\d+)/i);
+			if (pageMatch) {
+				const pNum = parseInt(pageMatch[1], 10);
+				if (!Number.isNaN(pNum) && pNum >= 1) {
+					openOriginalPage = pNum;
+					// Also land on the slide closest to that page so returning to slides stays aligned!
+					const bestSlide = this.flatNodes.find(
+						(n) =>
+							!n.isVirtualDeleted &&
+							n.level > 0 &&
+							getPdfPageForLine(conv.linePages, n.lineStart, conv.pageCount) >= pNum
+					);
+					if (bestSlide) initialNode = bestSlide;
+				}
+			} else {
+				const anchorQuery = cleanSub.toLowerCase();
+				initialNode =
+					this.flatNodes.find((n) => {
+						const titleLower = n.title.toLowerCase().trim();
+						return (
+							titleLower === anchorQuery ||
+							titleLower.replace(/^[#\s\d.\-_]+/, "") === anchorQuery.replace(/^[#\s\d.\-_]+/, "") ||
+							titleLower.includes(anchorQuery) ||
+							anchorQuery.includes(titleLower)
+						);
+					}) ||
+					this.flatNodes.find((n) => n.contentMarkdown.toLowerCase().includes(anchorQuery)) ||
+					null;
+			}
+		}
+
+		const hasPreamble =
+			this.flatNodes.length > 1 &&
+			hasSubstantivePreamble(conv.markdown, this.flatNodes[1].lineStart);
+		this.currentNode =
+			initialNode ||
+			(this.flatNodes.length > 1 && !hasPreamble ? this.flatNodes[1] : this.rootNode);
+
+		const diffInit = await this.computeDiffForLoadedNote(targetFile.path, conv.markdown, this.flatNodes);
+		this.activeDiffContext = diffInit.ctx;
+		this.diffEnabled = diffInit.autoEnable;
+		this.currentNode = this.resolveNavigableTarget(this.currentNode) || this.currentNode || this.rootNode;
+		if (!diffInit.ctx) {
+			await this.syncValidatedPdfCacheStateIfClean();
+		}
+
+		if (this.activeModal && this.currentNode) {
+			this.activeModal.closeMediaZoom(false);
+			this.activeModal.cancelScrollAnimation(false);
+			await this.activeModal.updateSlide(
+				this.currentNode,
+				this.activeSourcePath,
+				"zoom-in",
+				"start",
+				this.buildSlideRenderDecoration(this.currentNode)
+			);
+			this.updateSlideCounter();
+			this.updateCockpitUI();
+			this.applyCurrentSlideHighlights();
+			this.activeModal.showSubNoteBanner(
+				targetFile.name,
+				() => void this.popDocumentStack(),
+				"PDF"
+			);
+		}
+
+		if (this.tocComp && this.currentNode) {
+			this.tocComp.update(this.currentNode, this.flatNodes, this.buildTOCVisualMeta());
+		}
+
+		if (openOriginalPage !== null) {
+			await this.toggleOriginalPdfView(openOriginalPage);
 		}
 	}
 
@@ -4162,16 +4668,11 @@ export default class SlideFlowPlugin extends Plugin {
 
 		const targetFile = this.resolveLinkTargetFile(decodedLink, this.activeSourcePath);
 		if (targetFile && targetFile instanceof TFile) {
-			// Local vault PDF clicked -> open directly in SlideFlow's fullscreen PDF zoom viewer!
+			// Local vault PDF clicked -> open as SlideFlow Markdown slides with cached diffs & Original PDF toggle!
 			if (targetFile.extension.toLowerCase() === "pdf") {
 				const hashIdx = decodedLink.indexOf("#");
 				const subpath = hashIdx >= 0 ? decodedLink.slice(hashIdx) : "";
-				await this.activeModal?.openVaultPdfZoom(
-					targetFile.path,
-					subpath,
-					targetFile.name,
-					this.activeSourcePath
-				);
+				await this.openVaultPdfAsSubDocument(targetFile, subpath, allowAncestorJump);
 				return;
 			}
 
@@ -4212,6 +4713,11 @@ export default class SlideFlowPlugin extends Plugin {
 					rootNode: this.rootNode,
 					diffContext: this.activeDiffContext,
 					diffEnabled: this.diffEnabled,
+					isPdf: this.activeIsPdf,
+					pdfSha256: this.activePdfSha256,
+					pdfLinePages: this.activePdfLinePages,
+					pdfPageCount: this.activePdfPageCount,
+					pdfAssetsDir: this.activePdfAssetsDir,
 					readingFocusActive: this.activeModal?.isReadingFocusActive() ?? false,
 					readingFocusIndex: this.activeModal?.getReadingFocusIndex() ?? -1,
 					focusedLinkIndex: this.activeModal?.getFocusedLinkIndex() ?? -1,
@@ -4228,6 +4734,7 @@ export default class SlideFlowPlugin extends Plugin {
 			console.error("[SlideFlow] Failed reading unread_baselines.json:", err);
 		});
 
+			this.resetActivePdfState();
 			const markdownText = await this.readFreshMarkdownForFile(targetFile);
 			this.activeLoadedMarkdown = markdownText;
 			const parsed = parseMarkdownSections(markdownText);
@@ -4294,7 +4801,49 @@ export default class SlideFlowPlugin extends Plugin {
 		});
 
 		const parentFile = this.app.vault.getAbstractFileByPath(parentFrame.filePath);
-		if (parentFile instanceof TFile) {
+		if (parentFrame.isPdf && parentFile instanceof TFile && parentFile.extension.toLowerCase() === "pdf") {
+			try {
+				const conv = await this.pdfSlideCache.prepareVaultPdf(
+					this.app,
+					parentFile,
+					this.getPluginDirAbsPath(),
+					this.baselinesStore
+				);
+				this.applyActivePdfState(conv);
+				this.activeLoadedMarkdown = conv.markdown;
+				const parsed = parseMarkdownSections(conv.markdown);
+				this.rootNode = parsed.root;
+				this.flatNodes = parsed.flatNodes;
+
+				const diffInit = await this.computeDiffForLoadedNote(
+					parentFile.path,
+					conv.markdown,
+					this.flatNodes
+				);
+				this.activeDiffContext = diffInit.ctx;
+				this.diffEnabled = diffInit.ctx
+					? parentFrame.diffEnabled || diffInit.autoEnable
+					: false;
+				const matched = this.findMatchingNodeAfterReload(
+					this.flatNodes,
+					parentFrame.currentNode
+				);
+				this.currentNode = this.resolveNavigableTarget(matched) || matched || this.rootNode;
+			} catch {
+				this.activeIsPdf = true;
+				this.activePdfSha256 = parentFrame.pdfSha256 || "";
+				this.activePdfLinePages = parentFrame.pdfLinePages || [];
+				this.activePdfPageCount = parentFrame.pdfPageCount || 0;
+				this.activePdfAssetsDir = parentFrame.pdfAssetsDir || null;
+				this.flatNodes = parentFrame.flatNodes;
+				this.rootNode = parentFrame.rootNode;
+				this.currentNode = parentFrame.currentNode;
+				this.activeDiffContext = parentFrame.diffContext;
+				this.diffEnabled = parentFrame.diffEnabled;
+				this.reconcileActiveDiffWithBaselines();
+			}
+		} else if (parentFile instanceof TFile) {
+			this.resetActivePdfState();
 			// Always re-read parent note fresh from disk on pop (e.g. `🎯 Projets.md` updated while reviewing a project!)
 			const freshMarkdown = await this.readFreshMarkdownForFile(parentFile);
 			this.activeLoadedMarkdown = freshMarkdown;
@@ -4317,6 +4866,7 @@ export default class SlideFlowPlugin extends Plugin {
 			);
 			this.currentNode = this.resolveNavigableTarget(matched) || matched || this.rootNode;
 		} else {
+			this.resetActivePdfState();
 			this.flatNodes = parentFrame.flatNodes;
 			this.rootNode = parentFrame.rootNode;
 			this.currentNode = parentFrame.currentNode;
@@ -4356,7 +4906,11 @@ export default class SlideFlowPlugin extends Plugin {
 					: undefined
 			);
 			if (this.documentStack.length > 0) {
-				this.activeModal.showSubNoteBanner(parentFrame.fileTitle, () => void this.popDocumentStack());
+				this.activeModal.showSubNoteBanner(
+					parentFrame.fileTitle,
+					() => void this.popDocumentStack(),
+					parentFrame.isPdf ? "PDF" : "Sub-note"
+				);
 			} else {
 				this.activeModal.hideSubNoteBanner();
 			}
@@ -4490,6 +5044,10 @@ export default class SlideFlowPlugin extends Plugin {
 
 	private async jumpToCurrentSlideInEditor() {
 		if (!this.activeSourcePath) return;
+		if (this.activeIsPdf || isPdfVaultPath(this.activeSourcePath)) {
+			// Virtual slides from a PDF have no Markdown editor buffer to scroll
+			return;
+		}
 
 		const targetPath = this.activeSourcePath;
 		const targetLine = this.currentNode ? Math.max(0, this.currentNode.lineStart) : 0;

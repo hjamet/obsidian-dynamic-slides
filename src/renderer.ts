@@ -1,4 +1,5 @@
 import { App, Component, MarkdownRenderer } from "obsidian";
+import { PDF_ASSET_SCHEME, resolvePdfAssetDataUrl } from "./pdfSlideCache";
 
 export function enhanceSvgDimensions(svg: SVGSVGElement) {
 	if (!svg) return;
@@ -409,17 +410,40 @@ async function renderMarkdownWithDetails(
 	}
 }
 
+export function hydratePdfAssetImages(
+	containerEl: HTMLElement,
+	pdfAssetsDir?: string | null,
+	memo?: Map<string, string>
+): void {
+	if (!pdfAssetsDir) return;
+	const imgs = Array.from(containerEl.querySelectorAll<HTMLImageElement>("img"));
+	for (const img of imgs) {
+		const rawSrc = (img.getAttribute("src") || "").trim();
+		if (!rawSrc.toLowerCase().startsWith(PDF_ASSET_SCHEME)) continue;
+		const assetId = rawSrc.slice(PDF_ASSET_SCHEME.length).trim();
+		const dataUrl = resolvePdfAssetDataUrl(pdfAssetsDir, assetId, memo);
+		if (dataUrl) {
+			img.setAttribute("data-sf-pdf-asset", assetId);
+			img.setAttribute("src", dataUrl);
+			img.classList.add("slideflow-pdf-extracted-figure");
+		}
+	}
+}
+
 export async function renderSlideContent(
 	app: App,
 	markdown: string,
 	containerEl: HTMLElement,
 	sourcePath: string,
-	parentComponent: Component
+	parentComponent: Component,
+	pdfAssetsDir?: string | null,
+	pdfAssetMemo?: Map<string, string>
 ): Promise<Component> {
 	containerEl.empty();
 	const slideComponent = new Component();
 	parentComponent.addChild(slideComponent);
 	await renderMarkdownWithDetails(app, markdown, containerEl, sourcePath, slideComponent);
+	hydratePdfAssetImages(containerEl, pdfAssetsDir, pdfAssetMemo);
 	enhanceMermaidSvgElements(containerEl);
 	enhanceIframeElements(containerEl);
 	return slideComponent;

@@ -218,6 +218,33 @@ export class BaselinesStore {
 	}
 
 	/**
+	 * Atomically seeds an unread baseline entry for `notePath` ONLY when none already exists
+	 * (preserves cumulative diffs and `seenSlides` if already dirty). Used by SlideFlow's
+	 * cached PDF diff lifecycle when a previously reviewed PDF changes on disk.
+	 */
+	public seedBaselineIfAbsent(
+		notePath: string,
+		baselineMarkdown: string,
+		updatedBy: string = "pdf-cache",
+		summary: string = "PDF modified since last SlideFlow review"
+	): Promise<boolean> {
+		const norm = normalizeVaultPath(notePath);
+		return this.transact<boolean>((data) => {
+			if (Object.prototype.hasOwnProperty.call(data.notes, norm)) {
+				return { changed: false, result: false };
+			}
+			data.notes[norm] = {
+				baseline: baselineMarkdown,
+				updatedAt: new Date().toISOString(),
+				updatedBy,
+				summary,
+				seenSlides: {},
+			};
+			return { changed: true, result: true };
+		});
+	}
+
+	/**
 	 * Mirrors an explicit user-triggered persistent Markdown highlight (`H` -> `==...==`) into an
 	 * existing unread baseline (and matching `seenSlides`) when the pre-toggle lines existed
 	 * verbatim in the baseline, preventing Henri's own highlight from spawning a fake unread diff.

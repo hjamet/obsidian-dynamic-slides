@@ -40,12 +40,25 @@ export interface CockpitBarState {
 	totalPendingCommentsCount: number;
 	directCliEnabled: boolean;
 	canArchiveCurrentSlide: boolean;
+	isPdfDocument?: boolean;
+	isOriginalPdfOpen?: boolean;
+	currentPdfPage?: number | null;
+	totalPdfPages?: number | null;
 }
 
 export type InternalLinkVisualState = "normal" | "dirty" | "already-open";
 
 export interface SlideRenderDecoration {
 	overrideMarkdown?: string;
+	pdfAssetsDir?: string | null;
+}
+
+export interface VaultPdfZoomOptions {
+	isOriginalPdfToggle?: boolean;
+	pageCount?: number | null;
+	onSwitchToSlides?: () => void;
+	onCommentText?: () => void;
+	onCommentVoice?: () => void;
 }
 
 export class PresentationModal extends Component {
@@ -74,6 +87,8 @@ export class PresentationModal extends Component {
 	public onCommentVoiceClickCallback?: () => void;
 	public onToggleHighlightClickCallback?: () => void;
 	public onArchiveSlideClickCallback?: () => void;
+	public onToggleOriginalPdfClickCallback?: () => void;
+	public onOpenZoomedPdfAsSlidesCallback?: (pdfVaultPath: string) => void;
 	public onOpenQueueClickCallback?: () => void;
 	public onCopyOneShotClickCallback?: () => void;
 	public onSelectionCommentCallback?: (range: Range, startWithVoice: boolean) => void;
@@ -90,6 +105,8 @@ export class PresentationModal extends Component {
 
 	// Bottom-left hover action controls (no emojis, English labels, bold shortcuts)
 	private diffToggleBtnEl: HTMLButtonElement;
+	private pdfToggleBtnEl: HTMLButtonElement;
+	private pdfModePillEl: HTMLButtonElement;
 	private validateAllDiffsBtnEl: HTMLButtonElement;
 	private commentTextBtnEl: HTMLButtonElement;
 	private commentVoiceBtnEl: HTMLButtonElement;
@@ -97,6 +114,9 @@ export class PresentationModal extends Component {
 	private archiveBtnEl: HTMLButtonElement;
 	private queueBtnEl: HTMLButtonElement;
 	private copyBtnEl: HTMLButtonElement;
+	private activeIsPdfDocument: boolean = false;
+	private isOriginalPdfOverlay: boolean = false;
+	private pdfAssetMemo: Map<string, string> = new Map();
 
 	// Floating inline selection toolbar ("Comment C | Voice V" like Antigravity)
 	private selectionToolbarEl: HTMLElement | null = null;
@@ -196,6 +216,29 @@ export class PresentationModal extends Component {
 		this.diffToggleBtnEl.addEventListener("click", (evt) => {
 			evt.stopPropagation();
 			this.onToggleDiffClickCallback?.();
+		});
+
+		this.pdfToggleBtnEl = actionDockEl.createEl("button", {
+			cls: "slideflow-dock-btn slideflow-pdf-toggle-btn",
+			attr: { type: "button", title: "Toggle original PDF view (P)" }
+		});
+		this.pdfToggleBtnEl.innerHTML = `<span>PDF</span> <strong>P</strong>`;
+		this.pdfToggleBtnEl.style.display = "none";
+		this.pdfToggleBtnEl.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.onToggleOriginalPdfClickCallback?.();
+		});
+
+		// Always-visible top-right pill button when presenting a PDF so switching to the Original PDF
+		// (to inspect visual layout/form) takes one click or one keypress (`P`) without hunting hover docks.
+		this.pdfModePillEl = this.overlayEl.createEl("button", {
+			cls: "slideflow-pdf-mode-pill",
+			attr: { type: "button", title: "View original PDF layout at the current slide's page (P)" }
+		});
+		this.pdfModePillEl.style.display = "none";
+		this.pdfModePillEl.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.onToggleOriginalPdfClickCallback?.();
 		});
 
 		this.commentTextBtnEl = actionDockEl.createEl("button", {
@@ -1027,21 +1070,23 @@ export class PresentationModal extends Component {
 			this.onSelectionCommentCallback?.(captured, true);
 		});
 
-		const highlightBtn = bar.createEl("button", {
-			cls: "slideflow-sel-btn slideflow-sel-highlight-btn",
-			attr: { type: "button", title: "Save ==highlight== in note (H)" },
-		});
-		highlightBtn.innerHTML = `<span>Highlight</span> <strong>H</strong>`;
-		highlightBtn.addEventListener("click", (evt) => {
-			evt.preventDefault();
-			evt.stopPropagation();
-			const captured = this.pendingSelectionRange?.cloneRange() || range.cloneRange();
-			this.hideSelectionToolbar(true);
-			window.getSelection()?.removeAllRanges();
-			this.onSelectionHighlightCallback?.(captured);
-		});
+		if (!this.activeIsPdfDocument) {
+			const highlightBtn = bar.createEl("button", {
+				cls: "slideflow-sel-btn slideflow-sel-highlight-btn",
+				attr: { type: "button", title: "Save ==highlight== in note (H)" },
+			});
+			highlightBtn.innerHTML = `<span>Highlight</span> <strong>H</strong>`;
+			highlightBtn.addEventListener("click", (evt) => {
+				evt.preventDefault();
+				evt.stopPropagation();
+				const captured = this.pendingSelectionRange?.cloneRange() || range.cloneRange();
+				this.hideSelectionToolbar(true);
+				window.getSelection()?.removeAllRanges();
+				this.onSelectionHighlightCallback?.(captured);
+			});
+		}
 
-		const estW = 285;
+		const estW = this.activeIsPdfDocument ? 195 : 285;
 		const left = Math.max(12, Math.min(window.innerWidth - estW - 12, rect.right - estW));
 		const top = rect.bottom + 8 + 40 < window.innerHeight ? rect.bottom + 8 : Math.max(12, rect.top - 44);
 		bar.style.left = `${Math.round(left)}px`;
@@ -1061,6 +1106,10 @@ export class PresentationModal extends Component {
 	}
 
 	public updateCockpitBar(state: CockpitBarState): void {
+		const isPdf = Boolean(state.isPdfDocument);
+		const isOriginalPdfOpen = Boolean(state.isOriginalPdfOpen);
+		this.activeIsPdfDocument = isPdf;
+
 		if (state.hasNoteDiff) {
 			this.diffToggleBtnEl.style.display = "inline-flex";
 			this.diffToggleBtnEl.innerHTML = state.diffEnabled
@@ -1074,6 +1123,27 @@ export class PresentationModal extends Component {
 			this.diffToggleBtnEl.style.display = "none";
 			this.validateAllDiffsBtnEl.style.display = "none";
 		}
+
+		if (isPdf) {
+			const pageSuffix =
+				typeof state.currentPdfPage === "number" && state.currentPdfPage >= 1
+					? state.totalPdfPages && state.totalPdfPages > 1
+						? ` · p.${state.currentPdfPage}/${state.totalPdfPages}`
+						: ` · p.${state.currentPdfPage}`
+					: "";
+			this.pdfToggleBtnEl.style.display = "inline-flex";
+			this.pdfToggleBtnEl.innerHTML = isOriginalPdfOpen
+				? `<span>Slides</span> <strong>P</strong>`
+				: `<span>PDF</span> <strong>P</strong>`;
+			this.pdfToggleBtnEl.toggleClass("is-active", isOriginalPdfOpen);
+			this.pdfModePillEl.style.display = isOriginalPdfOpen ? "none" : "inline-flex";
+			this.pdfModePillEl.innerHTML = `<svg class="slideflow-pdf-pill-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg><span>Original PDF${pageSuffix}</span> <strong>P</strong>`;
+		} else {
+			this.pdfToggleBtnEl.style.display = "none";
+			this.pdfModePillEl.style.display = "none";
+		}
+
+		this.highlightBtnEl.style.display = isPdf ? "none" : "inline-flex";
 
 		if (state.currentSlideCommentsCount > 0) {
 			this.commentTextBtnEl.innerHTML = `<span>Comment (${state.currentSlideCommentsCount})</span> <strong>C</strong>`;
@@ -1175,7 +1245,7 @@ export class PresentationModal extends Component {
 		return this.overlayEl;
 	}
 
-	public showSubNoteBanner(noteTitle: string, onReturn: () => void) {
+	public showSubNoteBanner(noteTitle: string, onReturn: () => void, badgeText: string = "Sub-note") {
 		this.hideSubNoteBanner();
 		this.overlayEl.addClass("is-subnote");
 
@@ -1184,7 +1254,7 @@ export class PresentationModal extends Component {
 		this.leftHoverStackEl.insertBefore(bannerEl, this.actionDockEl);
 		this.subNoteBannerEl = bannerEl;
 
-		bannerEl.createDiv({ cls: "dynamic-slides-subnote-tag", text: "Sub-note" });
+		bannerEl.createDiv({ cls: "dynamic-slides-subnote-tag", text: badgeText });
 		bannerEl.createDiv({ cls: "dynamic-slides-subnote-title", text: noteTitle });
 		const returnBtn = bannerEl.createEl("button", {
 			cls: "dynamic-slides-subnote-return-btn",
@@ -1501,6 +1571,60 @@ export class PresentationModal extends Component {
 
 	public isPdfZoomActive(): boolean {
 		return Boolean(this.zoomContentEl?.querySelector(".dynamic-slides-zoom-pdf"));
+	}
+
+	public isOriginalPdfToggleActive(): boolean {
+		return this.isPdfZoomActive() && this.isOriginalPdfOverlay;
+	}
+
+	/**
+	 * Reads the 1-based page number currently displayed inside Obsidian's embedded PDF.js viewer.
+	 */
+	public getVisiblePdfPageNumber(): number | null {
+		if (!this.zoomContentEl) return null;
+		const body = this.zoomContentEl.querySelector<HTMLElement>(".slideflow-pdf-frame-body");
+		if (body) {
+			const pageInput = body.querySelector<HTMLInputElement>(
+				"input.pdf-page-input, .pdf-toolbar input[type='number'], .pdf-toolbar input"
+			);
+			if (pageInput && pageInput.value) {
+				const parsed = parseInt(pageInput.value.trim(), 10);
+				if (!Number.isNaN(parsed) && parsed >= 1) {
+					return parsed;
+				}
+			}
+			const viewer = body.querySelector<HTMLElement>(".pdf-viewer-container");
+			const pages = Array.from(body.querySelectorAll<HTMLElement>(".pdfViewer .page[data-page-number]"));
+			if (viewer && pages.length > 0) {
+				const vRect = viewer.getBoundingClientRect();
+				const midY = vRect.top + vRect.height * 0.42;
+				let bestPage: number | null = null;
+				let bestDist = Infinity;
+				for (const pg of pages) {
+					const r = pg.getBoundingClientRect();
+					if (r.height <= 0) continue;
+					const pNum = parseInt(pg.getAttribute("data-page-number") || "", 10);
+					if (Number.isNaN(pNum) || pNum < 1) continue;
+					if (r.top <= midY && r.bottom >= midY) {
+						return pNum;
+					}
+					const dist = Math.min(Math.abs(r.top - midY), Math.abs(r.bottom - midY));
+					if (dist < bestDist) {
+						bestDist = dist;
+						bestPage = pNum;
+					}
+				}
+				if (bestPage !== null) return bestPage;
+			}
+		}
+		const pdfEl = this.zoomContentEl.querySelector<HTMLElement>(".dynamic-slides-zoom-pdf");
+		const srcAttr = pdfEl?.getAttribute("data-pdf-source") || "";
+		const m = srcAttr.match(/#page=(\d+)/i);
+		if (m) {
+			const parsed = parseInt(m[1], 10);
+			if (!Number.isNaN(parsed) && parsed >= 1) return parsed;
+		}
+		return null;
 	}
 
 	public isTableZoomActive(): boolean {
@@ -1905,6 +2029,7 @@ export class PresentationModal extends Component {
 		this.pdfKickTimers = [];
 		this.pdfReflowInProgress = false;
 		this.pdfReflowDone = false;
+		this.isOriginalPdfOverlay = false;
 		if (this.zoomSlideComponent) {
 			unloadSlideContent(this.zoomSlideComponent, this);
 			this.zoomSlideComponent = null;
@@ -2266,7 +2391,8 @@ export class PresentationModal extends Component {
 		displayTitle?: string,
 		sourcePath?: string,
 		animated: boolean = true,
-		keepZoomIndex: boolean = false
+		keepZoomIndex: boolean = false,
+		opts?: VaultPdfZoomOptions
 	): Promise<void> {
 		if (!keepZoomIndex) {
 			this.activeZoomIndex = -1;
@@ -2274,6 +2400,7 @@ export class PresentationModal extends Component {
 		this.ensureZoomOverlay(false);
 		this.zoomOverlayEl?.addClass("is-pdf-zoom-overlay");
 		this.cleanupZoomResources();
+		this.isOriginalPdfOverlay = Boolean(opts?.isOriginalPdfToggle);
 
 		if (!this.zoomContentEl) return;
 		this.zoomContentEl.empty();
@@ -2283,16 +2410,69 @@ export class PresentationModal extends Component {
 		const title = displayTitle || pdfVaultPath.split("/").pop() || "PDF";
 
 		const wrapper = this.zoomContentEl.createDiv({
-			cls: "dynamic-slides-zoom-pdf",
+			cls: `dynamic-slides-zoom-pdf${this.isOriginalPdfOverlay ? " is-original-pdf-toggle" : ""}`,
 			attr: { "data-pdf-source": `![[${fullRef}]]` },
 		});
 		const frame = wrapper.createDiv({ cls: "slideflow-pdf-frame" });
 		const header = frame.createDiv({ cls: "slideflow-pdf-frame-header" });
-		header.createSpan({ cls: "slideflow-pdf-frame-title", text: title });
+		const leftMeta = header.createDiv({ cls: "slideflow-pdf-header-left" });
+		leftMeta.createSpan({ cls: "slideflow-pdf-frame-title", text: title });
 		if (cleanSubpath) {
-			header.createSpan({
+			leftMeta.createSpan({
 				cls: "slideflow-pdf-frame-badge",
 				text: cleanSubpath.replace(/^#/, ""),
+			});
+		} else if (opts?.pageCount && opts.pageCount > 0) {
+			leftMeta.createSpan({
+				cls: "slideflow-pdf-frame-badge",
+				text: `${opts.pageCount}p`,
+			});
+		}
+
+		const actionsEl = header.createDiv({ cls: "slideflow-pdf-header-actions" });
+		if (this.isOriginalPdfOverlay) {
+			const commentBtn = actionsEl.createEl("button", {
+				cls: "slideflow-pdf-header-btn",
+				attr: { type: "button", title: "Comment on visual layout / form (C)" },
+			});
+			commentBtn.innerHTML = `<span>Comment</span> <strong>C</strong>`;
+			commentBtn.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				opts?.onCommentText?.();
+			});
+
+			const voiceBtn = actionsEl.createEl("button", {
+				cls: "slideflow-pdf-header-btn",
+				attr: { type: "button", title: "Voice comment on PDF layout / form (V)" },
+			});
+			voiceBtn.innerHTML = `<span>Voice</span> <strong>V</strong>`;
+			voiceBtn.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				opts?.onCommentVoice?.();
+			});
+
+			const backBtn = actionsEl.createEl("button", {
+				cls: "slideflow-pdf-header-btn is-primary",
+				attr: { type: "button", title: "Return to Markdown slides & diffs (P or Esc)" },
+			});
+			backBtn.innerHTML = `<span>Back to Slides</span> <strong>P</strong>`;
+			backBtn.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				if (opts?.onSwitchToSlides) {
+					opts.onSwitchToSlides();
+				} else {
+					this.closeMediaZoom(true);
+				}
+			});
+		} else if (this.onOpenZoomedPdfAsSlidesCallback) {
+			const openSlidesBtn = actionsEl.createEl("button", {
+				cls: "slideflow-pdf-header-btn is-primary",
+				attr: { type: "button", title: "Convert and open this PDF as Markdown slides with cached diffs" },
+			});
+			openSlidesBtn.innerHTML = `<span>Open as Slides</span>`;
+			openSlidesBtn.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				this.onOpenZoomedPdfAsSlidesCallback?.(pdfVaultPath);
 			});
 		}
 
@@ -3056,7 +3236,9 @@ export class PresentationModal extends Component {
 			markdownToRender,
 			this.contentEl,
 			sourcePath,
-			this
+			this,
+			decoration?.pdfAssetsDir,
+			this.pdfAssetMemo
 		);
 
 		const isFullDocument = node.level === 0;
@@ -3143,7 +3325,9 @@ export class PresentationModal extends Component {
 			markdownToRender,
 			this.contentEl,
 			sourcePath,
-			this
+			this,
+			decoration?.pdfAssetsDir,
+			this.pdfAssetMemo
 		);
 
 		const isFullDocument = node.level === 0;

@@ -143,7 +143,14 @@ function serializeNode(node: Node, mode: "current" | "old", checkLiveVisibility:
 
 	if (tag === "img") {
 		const alt = el.getAttribute("alt") || "image";
+		const pdfAsset = el.getAttribute("data-sf-pdf-asset");
+		if (pdfAsset) {
+			return `![${alt}](slideflow-pdf-asset://${pdfAsset})`;
+		}
 		const src = el.getAttribute("src") || "";
+		if (src.startsWith("data:")) {
+			return `![${alt}](embedded-image)`;
+		}
 		return `![${alt}](${src})`;
 	}
 
@@ -323,7 +330,8 @@ export function extractZoomContext(
 	notePath: string,
 	sectionHeading: string,
 	activeZoomIndex: number,
-	rawOwnMarkdown: string
+	rawOwnMarkdown: string,
+	pdfMeta?: { page?: number | null; isOriginalPdfView?: boolean }
 ): ExtractedCommentContext {
 	const isTable = Boolean(zoomContentEl.querySelector(".dynamic-slides-zoom-table"));
 	const isCode = Boolean(zoomContentEl.querySelector(".dynamic-slides-zoom-code"));
@@ -339,9 +347,17 @@ export function extractZoomContext(
 	let hadDiff = false;
 
 	if (pdfZoomEl) {
-		scopeLabel = "Zoom · PDF";
+		const pageNum = typeof pdfMeta?.page === "number" && pdfMeta.page >= 1 ? pdfMeta.page : null;
+		const isOrig = Boolean(pdfMeta?.isOriginalPdfView);
+		if (isOrig) {
+			scopeLabel = pageNum ? `Original PDF · Page ${pageNum}` : "Original PDF";
+		} else {
+			scopeLabel = pageNum ? `Zoom · PDF · Page ${pageNum}` : "Zoom · PDF";
+		}
 		const pdfRef = pdfZoomEl.getAttribute("data-pdf-source") || "[PDF document]";
-		currentText = pdfRef;
+		currentText = isOrig
+			? `Original PDF layout view — ${pdfRef}${pageNum ? ` (Page ${pageNum})` : ""}`
+			: `${pdfRef}${pageNum ? ` (Page ${pageNum})` : ""}`;
 	} else if (pluginZoomEl) {
 		const pluginLang = (pluginZoomEl.getAttribute("data-plugin-lang") || "").trim();
 		scopeLabel = pluginLang ? `Zoom · ${pluginLang}` : "Zoom · Widget";
@@ -373,8 +389,13 @@ export function extractZoomContext(
 		scopeLabel = "Zoom · Image";
 		const imgEl = zoomContentEl.querySelector("img");
 		const alt = imgEl?.getAttribute("alt") || "image";
-		const src = imgEl?.getAttribute("src") || "";
-		currentText = `![${alt}](${src})`;
+		const pdfAsset = imgEl?.getAttribute("data-sf-pdf-asset");
+		if (pdfAsset) {
+			currentText = `![${alt}](slideflow-pdf-asset://${pdfAsset})`;
+		} else {
+			const src = imgEl?.getAttribute("src") || "";
+			currentText = src.startsWith("data:") ? `![${alt}](embedded-image)` : `![${alt}](${src})`;
+		}
 	} else if (isIframe) {
 		scopeLabel = "Zoom · Embed";
 		const iframeEl = zoomContentEl.querySelector("iframe");

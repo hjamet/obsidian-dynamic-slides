@@ -14,6 +14,7 @@ export interface KeyboardNavigatorCallbacks {
 	onOpenCommentVoice?: () => void;
 	onToggleHighlight?: () => void;
 	onArchiveSlide?: () => void;
+	onToggleOriginalPdf?: () => void;
 	onToggleDiff?: () => void;
 	onNextDiffSlide?: () => void;
 	onPrevDiffSlide?: () => void;
@@ -251,6 +252,16 @@ export class KeyboardNavigator {
 				evt.preventDefault();
 				evt.stopPropagation();
 				this.callbacks.onToggleHighlight();
+				return;
+			}
+
+			if (lowerKey === "p" && !evt.shiftKey && this.callbacks.onToggleOriginalPdf) {
+				if (evt.repeat) {
+					return;
+				}
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.callbacks.onToggleOriginalPdf();
 				return;
 			}
 

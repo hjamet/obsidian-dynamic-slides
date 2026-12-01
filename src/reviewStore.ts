@@ -45,6 +45,7 @@ export interface ReviewComment {
 	stackDepth?: number; // DocumentStack navigation depth (0 = initial note, 1 = sub-note / project clicked from dashboard, etc.)
 	lineStart: number; // 1-indexed
 	lineEnd: number; // 1-indexed
+	pdfPage?: number | null; // 1-indexed PDF page when commenting on a PDF slide or Original PDF view
 	scopeType?: CommentScopeType;
 	scopeLabel?: string;
 	contextKey?: string;
@@ -542,13 +543,36 @@ export class ReviewStore {
 			const refPath = basePath
 				? path.join(basePath, ...notePath.split("/"))
 				: notePath;
-			lines.push(`  <note path="${escapeXmlAttr(refPath)}">`);
+			const isPdfNote = notePath.toLowerCase().endsWith(".pdf");
+			if (isPdfNote) {
+				const linkedProjectRoot = noteItems.find(
+					(c) =>
+						c.projectRootPath &&
+						c.projectRootPath !== notePath &&
+						c.projectRootPath.toLowerCase().endsWith(".md")
+				)?.projectRootPath;
+				const projectRootAbs = linkedProjectRoot
+					? basePath
+						? path.join(basePath, ...linkedProjectRoot.split("/"))
+						: linkedProjectRoot
+					: "";
+				const projAttr = projectRootAbs
+					? ` project_root="${escapeXmlAttr(projectRootAbs)}"`
+					: "";
+				const pdfHint =
+					"This PDF was reviewed as virtual Markdown slides (and/or Original PDF layout view) from SlideFlow's cache without creating any .md note in the vault. If this PDF is compiled from Henri's source code/document (e.g. LaTeX/Overleaf, HTML, DOCX, Typst), locate and apply the requested modifications directly in the original source files and update the PDF in place; if it is an external PDF without sources (e.g. a student manuscript), produce review feedback instead.";
+				lines.push(
+					`  <note path="${escapeXmlAttr(refPath)}" type="pdf"${projAttr} source_edit_hint="${escapeXmlAttr(pdfHint)}">`
+				);
+			} else {
+				lines.push(`  <note path="${escapeXmlAttr(refPath)}">`);
+			}
 
 			const contextGroups = new Map<string, ReviewComment[]>();
 			for (const c of noteItems) {
 				const key =
 					c.contextKey ||
-					`${c.sectionHeading}::${c.scopeType || "viewport"}::${c.excerpt}::${c.oldExcerpt || ""}`;
+					`${c.sectionHeading}::${c.scopeType || "viewport"}::${c.pdfPage || ""}::${c.excerpt}::${c.oldExcerpt || ""}`;
 				const bucket = contextGroups.get(key) || [];
 				bucket.push(c);
 				contextGroups.set(key, bucket);
@@ -561,9 +585,13 @@ export class ReviewStore {
 						? `${rep.lineStart}-${rep.lineEnd}`
 						: `${rep.lineStart}`;
 				const scopeAttr = rep.scopeLabel || "Slide";
+				const pageAttr =
+					typeof rep.pdfPage === "number" && rep.pdfPage >= 1
+						? ` page="${rep.pdfPage}"`
+						: "";
 
 				lines.push(
-					`    <target section="${escapeXmlAttr(rep.sectionHeading)}" lines="${escapeXmlAttr(lineAttr)}" scope="${escapeXmlAttr(scopeAttr)}">`
+					`    <target section="${escapeXmlAttr(rep.sectionHeading)}" lines="${escapeXmlAttr(lineAttr)}"${pageAttr} scope="${escapeXmlAttr(scopeAttr)}">`
 				);
 
 				if (rep.hadDiff) {
