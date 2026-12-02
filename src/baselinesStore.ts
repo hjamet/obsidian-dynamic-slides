@@ -13,7 +13,10 @@
 
 import { App } from "obsidian";
 import { hashText, SeenSlideRecord } from "./diffEngine";
-import { replaceArchivedSectionInBaselineMarkdown } from "./slideArchiver";
+import {
+	removeSectionInBaselineMarkdown,
+	replaceArchivedSectionInBaselineMarkdown,
+} from "./slideArchiver";
 import {
 	FileStamp,
 	readVaultJsonAtomic,
@@ -368,6 +371,79 @@ export class BaselinesStore {
 						seenAt: nowIso,
 					};
 					seenChanged = true;
+				}
+			}
+
+			if (opts.deletedChildItems && opts.deletedChildItems.length > 0) {
+				for (const del of opts.deletedChildItems) {
+					const prev = seen[del.slideKey];
+					if (!prev || prev.hash !== del.hash) {
+						seen[del.slideKey] = {
+							hash: del.hash,
+							text: "",
+							seenAt: nowIso,
+						};
+						seenChanged = true;
+					}
+				}
+			}
+
+			if (seenChanged) {
+				entry.seenSlides = seen;
+				anyChanged = true;
+			}
+
+			return { changed: anyChanged, result: anyChanged };
+		});
+	}
+
+	/**
+	 * Atomically keeps `_agents/unread_baselines.json` clean after Henri deletes a slide (`S`):
+	 * mirrors the section removal into the note's unread baseline (if present), removes stale
+	 * `seenSlides` entries for the deleted slide and its descendants, marks any already-deleted
+	 * virtual/inline child items as seen, and purges the baseline entry entirely if the updated
+	 * note now matches the baseline byte-for-byte.
+	 */
+	public syncDeletedSlideInBaselines(
+		notePath: string,
+		opts: {
+			candidateHeadings: Array<{ level: number; title: string }>;
+			updatedMarkdown: string;
+			deletedSlideKeys?: string[];
+			deletedChildItems?: Array<{ slideKey: string; hash: string }>;
+		}
+	): Promise<boolean> {
+		const normNote = normalizeVaultPath(notePath);
+		return this.transact<boolean>((data) => {
+			const entry = data.notes[normNote];
+			if (!entry) {
+				return { changed: false, result: false };
+			}
+
+			let anyChanged = false;
+			const baseRes = removeSectionInBaselineMarkdown(entry.baseline, opts.candidateHeadings);
+			if (baseRes.changed) {
+				entry.baseline = baseRes.text;
+				anyChanged = true;
+			}
+
+			const normBase = entry.baseline.replace(/\r\n/g, "\n").trim();
+			const normCurr = opts.updatedMarkdown.replace(/\r\n/g, "\n").trim();
+			if (normBase === normCurr) {
+				delete data.notes[normNote];
+				return { changed: true, result: true };
+			}
+
+			const seen = entry.seenSlides || {};
+			let seenChanged = false;
+			const nowIso = new Date().toISOString();
+
+			if (opts.deletedSlideKeys && opts.deletedSlideKeys.length > 0) {
+				for (const key of opts.deletedSlideKeys) {
+					if (Object.prototype.hasOwnProperty.call(seen, key)) {
+						delete seen[key];
+						seenChanged = true;
+					}
 				}
 			}
 

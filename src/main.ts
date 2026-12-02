@@ -38,12 +38,15 @@ import {
 } from "./markdownHighlighter";
 import {
 	canArchiveSectionNode,
+	canDeleteSectionNode,
+	deleteSlideSection,
 	extractAndArchiveSlide,
 	formatLocalDateIso,
 	resolveSubnoteTargetFolder,
 	resolveUniqueSubnotePath,
 	sanitizeHeadingToFilename,
 } from "./slideArchiver";
+import { stripHeadingLinksToPlainText } from "./headingUtils";
 import {
 	CliSessionBatch,
 	GENERAL_NOTE_PATH,
@@ -244,6 +247,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private activeVaultModifyRef: EventRef | null = null;
 	private liveReloadTimerId: number | null = null;
 	private isArchivingSlide: boolean = false;
+	private isDeletingSlide: boolean = false;
 
 	async onload() {
 		console.log("Loading SlideFlow plugin");
@@ -1352,6 +1356,8 @@ export default class SlideFlowPlugin extends Plugin {
 			directCliEnabled: this.settings.directCliEnabled,
 			canArchiveCurrentSlide:
 				!this.activeIsPdf && canArchiveSectionNode(this.currentNode, this.flatNodes).canArchive,
+			canDeleteCurrentSlide:
+				!this.activeIsPdf && canDeleteSectionNode(this.currentNode, this.flatNodes).canDelete,
 			isPdfDocument: this.activeIsPdf,
 			isOriginalPdfOpen: this.activeModal.isOriginalPdfToggleActive(),
 			currentPdfPage: this.getCurrentSlidePdfPage(),
@@ -2246,6 +2252,7 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeModal.onCommentVoiceClickCallback = () => this.openCommentModal(true);
 		this.activeModal.onToggleHighlightClickCallback = () => void this.toggleMarkdownHighlight();
 		this.activeModal.onArchiveSlideClickCallback = () => void this.archiveCurrentSlide();
+		this.activeModal.onDeleteSlideClickCallback = () => this.requestDeleteCurrentSlide();
 		this.activeModal.onOpenQueueClickCallback = () => this.toggleReviewDrawer();
 		this.activeModal.onCopyOneShotClickCallback = () => void this.handleSlideCtrlEnter();
 		this.activeModal.onSelectionCommentCallback = (range: Range, startWithVoice: boolean) => {
@@ -2433,6 +2440,7 @@ export default class SlideFlowPlugin extends Plugin {
 			onOpenCommentVoice: () => this.openCommentModal(true),
 			onToggleHighlight: () => void this.toggleMarkdownHighlight(),
 			onArchiveSlide: () => void this.archiveCurrentSlide(),
+			onDeleteSlide: () => this.requestDeleteCurrentSlide(),
 			onToggleOriginalPdf: () => void this.toggleOriginalPdfView(),
 			onToggleDiff: () => this.toggleDiffMode(),
 			onNextDiffSlide: () => this.jumpToNextDiffSlide(),
@@ -3227,6 +3235,272 @@ export default class SlideFlowPlugin extends Plugin {
 			new Notice(`SlideFlow archive failed: ${err?.message || String(err)}`, 8000);
 		} finally {
 			this.isArchivingSlide = false;
+		}
+	}
+
+	/**
+	 * Opens a keyboard-first confirmation modal (`S` shortcut) before permanently deleting
+	 * the current Markdown slide section (and any nested subsections) from the note.
+	 */
+	private requestDeleteCurrentSlide(): void {
+		if (this.isDeletingSlide || this.isArchivingSlide) return;
+		if (!this.activeModal || !this.currentNode || !this.activeSourcePath) return;
+		if (this.exitConfirmModal?.isOpen()) return;
+		if (this.activeIsPdf) {
+			new Notice("Slides generated from a PDF cannot be deleted.");
+			return;
+		}
+		if (this.activeModal.isPdfZoomActive()) {
+			new Notice("Close PDF zoom (Esc) before deleting this slide.");
+			return;
+		}
+
+		const eligibility = canDeleteSectionNode(this.currentNode, this.flatNodes);
+		if (!eligibility.canDelete) {
+			new Notice(eligibility.reason || "Cannot delete this slide.");
+			return;
+		}
+
+		if (!this.exitConfirmModal) {
+			new Notice("Confirmation modal is unavailable.");
+			return;
+		}
+
+		const targetNode = this.currentNode;
+		const targetSourcePath = this.activeSourcePath;
+		const realDescendants = this.collectAllDescendants(targetNode).filter(
+			(d) => !d.isVirtualDeleted
+		);
+		const slideCommentsCount = this.reviewStore.getForSlide(
+			targetSourcePath,
+			targetNode.title
+		).length;
+
+		const baseMsg =
+			realDescendants.length > 0
+				? `This will permanently delete this section and its ${realDescendants.length} nested subsection${realDescendants.length > 1 ? "s" : ""} from the Markdown note.`
+				: "This will permanently delete this section from the Markdown note.";
+		const commentHint =
+			slideCommentsCount > 0
+				? ` (${slideCommentsCount} pending review comment${slideCommentsCount > 1 ? "s" : ""} on this slide will remain in the queue unless deleted.)`
+				: "";
+
+		const cleanTitle = stripHeadingLinksToPlainText(targetNode.title) || targetNode.title;
+
+		this.exitConfirmModal.open({
+			title: "Delete current slide?",
+			message: `${baseMsg}${commentHint}`,
+			quotePreview: cleanTitle,
+			confirmLabelHtml: `Delete <strong>↵</strong>`,
+			confirmVariant: "danger",
+			confirmShortcut: "Enter",
+			cancelLabelHtml: `Cancel <strong>Esc</strong>`,
+			onConfirm: () => this.executeDeleteCurrentSlide(targetNode, targetSourcePath),
+			onCancel: () => {},
+		});
+	}
+
+	/**
+	 * Permanently deletes the confirmed Markdown slide section from disk, keeps
+	 * `_agents/unread_baselines.json` synchronized so zero fake virtual deleted slides spawn,
+	 * and advances cleanly to the next (or previous) slide.
+	 */
+	private async executeDeleteCurrentSlide(
+		prevNode: SectionNode,
+		expectedSourcePath: string
+	): Promise<void> {
+		if (this.isDeletingSlide) return;
+		if (!this.activeModal || this.activeSourcePath !== expectedSourcePath) return;
+
+		const abstractFile = this.app.vault.getAbstractFileByPath(expectedSourcePath);
+		if (!(abstractFile instanceof TFile)) {
+			new Notice("Active note file not found.");
+			return;
+		}
+
+		this.isDeletingSlide = true;
+		try {
+			const freshMarkdown = await this.readFreshMarkdownForFile(abstractFile);
+			const freshLines = freshMarkdown.replace(/\r\n/g, "\n").split("\n");
+
+			let targetLineStart = prevNode.lineStart;
+			const expectedHeading = freshLines[targetLineStart]?.match(/^(#{1,6})\s+(.+?)\s*$/);
+			const expectedTitle = expectedHeading
+				? expectedHeading[2].replace(/\s+#+\s*$/, "").trim()
+				: "";
+			if (
+				!expectedHeading ||
+				expectedHeading[1].length !== prevNode.level ||
+				normalizeTitle(expectedTitle) !== normalizeTitle(prevNode.title)
+			) {
+				const freshHeadings = extractHeadingsFromMarkdown(freshMarkdown);
+				const normCurr = normalizeTitle(prevNode.title);
+				const relocated =
+					freshHeadings.find(
+						(h) => h.level === prevNode.level && normalizeTitle(h.heading) === normCurr
+					) || freshHeadings.find((h) => normalizeTitle(h.heading) === normCurr);
+				if (!relocated) {
+					new Notice("Could not locate this slide heading in the note on disk.");
+					return;
+				}
+				targetLineStart = relocated.position.start.line;
+			}
+
+			const deleteRes = deleteSlideSection(freshMarkdown, targetLineStart);
+			if (!deleteRes.ok || typeof deleteRes.updatedOriginalMarkdown !== "string") {
+				new Notice(deleteRes.reason || "Could not delete this slide.");
+				return;
+			}
+
+			const prevDiffEnabled = this.diffEnabled;
+			const descendants = this.collectAllDescendants(prevNode);
+			const removedIds = new Set<string>([prevNode.id, ...descendants.map((d) => d.id)]);
+
+			// Capture the exact next / previous real non-skipped slide identities before mutating flatNodes
+			const prevFlatIdx = this.flatNodes.findIndex((n) => n.id === prevNode.id);
+			let nextAnchor: { level: number; normTitle: string } | null = null;
+			let prevAnchor: { level: number; normTitle: string } | null = null;
+			const minValidIdx = this.flatNodes.length > 1 ? 1 : 0;
+
+			for (let i = Math.max(minValidIdx, prevFlatIdx + 1); i < this.flatNodes.length; i++) {
+				const cand = this.flatNodes[i];
+				if (removedIds.has(cand.id) || this.isSkippedEmptySlide(cand)) continue;
+				nextAnchor = { level: cand.level, normTitle: normalizeTitle(cand.title) };
+				break;
+			}
+			for (let i = Math.min(prevFlatIdx - 1, this.flatNodes.length - 1); i >= minValidIdx; i--) {
+				const cand = this.flatNodes[i];
+				if (removedIds.has(cand.id) || this.isSkippedEmptySlide(cand)) continue;
+				prevAnchor = { level: cand.level, normTitle: normalizeTitle(cand.title) };
+				break;
+			}
+
+			// Collect baseline candidate headings + seenSlides keys to keep unread_baselines clean
+			const candidateHeadings: Array<{ level: number; title: string }> = [];
+			const slideDiff = this.activeDiffContext?.slideDiffs.get(prevNode.id);
+			if (slideDiff?.rawOldMarkdown) {
+				const firstOldLine =
+					slideDiff.rawOldMarkdown.replace(/\r\n/g, "\n").split("\n")[0] || "";
+				const oldHeadMatch = firstOldLine.match(/^(#{1,6})\s+(.+?)\s*$/);
+				if (oldHeadMatch) {
+					candidateHeadings.push({
+						level: oldHeadMatch[1].length,
+						title: oldHeadMatch[2].replace(/\s+#+\s*$/, "").trim(),
+					});
+				}
+			}
+			candidateHeadings.push({ level: prevNode.level, title: prevNode.title });
+
+			const deletedSlideKeys: string[] = [];
+			const deletedChildItems: Array<{ slideKey: string; hash: string }> = [];
+			if (this.activeDiffContext) {
+				if (slideDiff) {
+					deletedSlideKeys.push(slideDiff.slideKey);
+				}
+				for (const desc of descendants) {
+					const descDiff = this.activeDiffContext.slideDiffs.get(desc.id);
+					if (!descDiff) continue;
+					if (desc.isVirtualDeleted) {
+						deletedChildItems.push({
+							slideKey: descDiff.slideKey,
+							hash: descDiff.currentHash,
+						});
+					} else {
+						deletedSlideKeys.push(descDiff.slideKey);
+					}
+				}
+				const inlineDels =
+					this.activeDiffContext.inlineDeletedByParentId.get(prevNode.id) || [];
+				for (const del of inlineDels) {
+					deletedChildItems.push({ slideKey: del.slideKey, hash: del.hash });
+				}
+				for (const desc of descendants) {
+					const descInline =
+						this.activeDiffContext.inlineDeletedByParentId.get(desc.id) || [];
+					for (const del of descInline) {
+						deletedChildItems.push({ slideKey: del.slideKey, hash: del.hash });
+					}
+				}
+			}
+
+			if (this.activeModal.isMediaZoomActive()) {
+				this.activeModal.closeMediaZoom(false);
+			}
+
+			this.activeLoadedMarkdown = deleteRes.updatedOriginalMarkdown;
+			await this.app.vault.modify(abstractFile, deleteRes.updatedOriginalMarkdown);
+
+			await this.baselinesStore.syncDeletedSlideInBaselines(abstractFile.path, {
+				candidateHeadings,
+				updatedMarkdown: deleteRes.updatedOriginalMarkdown,
+				deletedSlideKeys,
+				deletedChildItems,
+			});
+
+			const parsed = parseMarkdownSections(deleteRes.updatedOriginalMarkdown);
+			this.rootNode = parsed.root;
+			this.flatNodes = parsed.flatNodes;
+
+			const diffInit = await this.computeDiffForLoadedNote(
+				abstractFile.path,
+				deleteRes.updatedOriginalMarkdown,
+				this.flatNodes
+			);
+			this.activeDiffContext = diffInit.ctx;
+			this.diffEnabled = diffInit.ctx ? prevDiffEnabled : false;
+
+			const findByAnchor = (
+				anchor: { level: number; normTitle: string } | null
+			): SectionNode | null => {
+				if (!anchor) return null;
+				return (
+					this.flatNodes.find(
+						(n) =>
+							!this.isSkippedEmptySlide(n) &&
+							n.level === anchor.level &&
+							normalizeTitle(n.title) === anchor.normTitle
+					) ||
+					this.flatNodes.find(
+						(n) =>
+							!this.isSkippedEmptySlide(n) &&
+							normalizeTitle(n.title) === anchor.normTitle
+					) ||
+					null
+				);
+			};
+
+			let targetNode: SectionNode | null = findByAnchor(nextAnchor);
+			let direction: "next" | "prev" | "jump" = "next";
+			if (!targetNode) {
+				targetNode = findByAnchor(prevAnchor);
+				direction = "prev";
+			}
+			if (!targetNode) {
+				const newMinIdx = this.flatNodes.length > 1 ? 1 : 0;
+				for (let i = newMinIdx; i < this.flatNodes.length; i++) {
+					if (!this.isSkippedEmptySlide(this.flatNodes[i])) {
+						targetNode = this.flatNodes[i];
+						direction = "jump";
+						break;
+					}
+				}
+			}
+			if (!targetNode) {
+				targetNode = this.flatNodes[0] || this.rootNode;
+				direction = "prev";
+			}
+
+			if (targetNode && this.activeModal) {
+				await this.goToNode(targetNode, direction, "start");
+			}
+
+			const deletedLabel = stripHeadingLinksToPlainText(prevNode.title) || prevNode.title;
+			new Notice(`Deleted slide "${deletedLabel}".`, 4500);
+		} catch (err: any) {
+			console.error("[SlideFlow] Failed deleting slide:", err);
+			new Notice(`SlideFlow delete failed: ${err?.message || String(err)}`, 8000);
+		} finally {
+			this.isDeletingSlide = false;
 		}
 	}
 

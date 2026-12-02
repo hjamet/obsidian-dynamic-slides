@@ -40,6 +40,7 @@ export interface CockpitBarState {
 	totalPendingCommentsCount: number;
 	directCliEnabled: boolean;
 	canArchiveCurrentSlide: boolean;
+	canDeleteCurrentSlide: boolean;
 	isPdfDocument?: boolean;
 	isOriginalPdfOpen?: boolean;
 	currentPdfPage?: number | null;
@@ -87,6 +88,7 @@ export class PresentationModal extends Component {
 	public onCommentVoiceClickCallback?: () => void;
 	public onToggleHighlightClickCallback?: () => void;
 	public onArchiveSlideClickCallback?: () => void;
+	public onDeleteSlideClickCallback?: () => void;
 	public onToggleOriginalPdfClickCallback?: () => void;
 	public onOpenZoomedPdfAsSlidesCallback?: (pdfVaultPath: string) => void;
 	public onOpenQueueClickCallback?: () => void;
@@ -112,6 +114,7 @@ export class PresentationModal extends Component {
 	private commentVoiceBtnEl: HTMLButtonElement;
 	private highlightBtnEl: HTMLButtonElement;
 	private archiveBtnEl: HTMLButtonElement;
+	private deleteBtnEl: HTMLButtonElement;
 	private queueBtnEl: HTMLButtonElement;
 	private copyBtnEl: HTMLButtonElement;
 	private activeIsPdfDocument: boolean = false;
@@ -280,6 +283,17 @@ export class PresentationModal extends Component {
 		this.archiveBtnEl.addEventListener("click", (evt) => {
 			evt.stopPropagation();
 			this.onArchiveSlideClickCallback?.();
+		});
+
+		this.deleteBtnEl = actionDockEl.createEl("button", {
+			cls: "slideflow-dock-btn slideflow-delete-btn",
+			attr: { type: "button", title: "Delete current slide from note (S)" }
+		});
+		this.deleteBtnEl.innerHTML = `<span>Delete</span> <strong>S</strong>`;
+		this.deleteBtnEl.style.display = "none";
+		this.deleteBtnEl.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.onDeleteSlideClickCallback?.();
 		});
 
 		this.queueBtnEl = actionDockEl.createEl("button", {
@@ -1154,6 +1168,7 @@ export class PresentationModal extends Component {
 		}
 
 		this.archiveBtnEl.style.display = state.canArchiveCurrentSlide ? "inline-flex" : "none";
+		this.deleteBtnEl.style.display = state.canDeleteCurrentSlide ? "inline-flex" : "none";
 
 		if (state.totalPendingCommentsCount > 0) {
 			this.queueBtnEl.style.display = "inline-flex";

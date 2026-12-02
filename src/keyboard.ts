@@ -14,6 +14,7 @@ export interface KeyboardNavigatorCallbacks {
 	onOpenCommentVoice?: () => void;
 	onToggleHighlight?: () => void;
 	onArchiveSlide?: () => void;
+	onDeleteSlide?: () => void;
 	onToggleOriginalPdf?: () => void;
 	onToggleDiff?: () => void;
 	onNextDiffSlide?: () => void;
@@ -231,6 +232,16 @@ export class KeyboardNavigator {
 				evt.preventDefault();
 				evt.stopPropagation();
 				this.callbacks.onArchiveSlide();
+				return;
+			}
+
+			if (lowerKey === "s" && this.callbacks.onDeleteSlide) {
+				if (evt.repeat) {
+					return;
+				}
+				evt.preventDefault();
+				evt.stopPropagation();
+				this.callbacks.onDeleteSlide();
 				return;
 			}
 

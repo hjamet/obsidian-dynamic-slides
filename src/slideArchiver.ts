@@ -69,6 +69,19 @@ export interface ArchiveEligibility {
 	reason?: string;
 }
 
+export interface DeleteEligibility {
+	canDelete: boolean;
+	reason?: string;
+}
+
+export interface DeleteSlideResult {
+	ok: boolean;
+	reason?: string;
+	level?: number;
+	rawTitle?: string;
+	updatedOriginalMarkdown?: string;
+}
+
 export interface ArchiveSlideParams {
 	markdown: string;
 	targetLineStart: number;
@@ -142,6 +155,38 @@ export function canArchiveSectionNode(
 		return { canArchive: false, reason: "Current slide has no content to archive." };
 	}
 	return { canArchive: true };
+}
+
+/**
+ * Checks whether a parsed SectionNode is eligible for permanent deletion via `S`.
+ * Unlike `A`, allows deleting pure-wikilink headings and empty heading leaves.
+ */
+export function canDeleteSectionNode(
+	node: SectionNode | null | undefined,
+	flatNodes: SectionNode[]
+): DeleteEligibility {
+	if (!node) {
+		return { canDelete: false, reason: "No active slide to delete." };
+	}
+	if (node.isVirtualDeleted) {
+		return {
+			canDelete: false,
+			reason: "This deleted diff section is already absent from the note.",
+		};
+	}
+	if (node.level <= 0) {
+		return { canDelete: false, reason: "Current slide has no Markdown heading to delete." };
+	}
+	if (node.level === 1) {
+		const realH1Count = flatNodes.filter((n) => !n.isVirtualDeleted && n.level === 1).length;
+		if (realH1Count <= 1) {
+			return {
+				canDelete: false,
+				reason: "Cannot delete the main document title (H1); navigate to a subsection.",
+			};
+		}
+	}
+	return { canDelete: true };
 }
 
 /**
@@ -504,6 +549,70 @@ function rebuildOriginalWithArchivedHeading(
 	return joined;
 }
 
+function rebuildOriginalWithoutSection(
+	lines: string[],
+	lineStart: number,
+	sectionEndExclusive: number,
+	originalEndedWithNewline: boolean,
+	eol: string
+): string {
+	const beforeLines = lines.slice(0, lineStart);
+	const tailLines = lines.slice(sectionEndExclusive);
+
+	let beforeEnd = beforeLines.length;
+	while (beforeEnd > 0 && beforeLines[beforeEnd - 1].trim() === "") {
+		beforeEnd--;
+	}
+	let cleanBefore = beforeLines.slice(0, beforeEnd);
+
+	let tailStart = 0;
+	while (tailStart < tailLines.length && tailLines[tailStart].trim() === "") {
+		tailStart++;
+	}
+	let cleanTail = tailLines.slice(tailStart);
+
+	const tailStartsWithClosingDetails =
+		cleanTail.length > 0 && /^<\/details\s*>/i.test(cleanTail[0].trim());
+
+	// Never leave an orphaned trailing `---` at EOF or directly before `</details>`
+	if (cleanTail.length === 0 || tailStartsWithClosingDetails) {
+		while (
+			cleanBefore.length > 0 &&
+			HORIZONTAL_RULE_RE.test(cleanBefore[cleanBefore.length - 1].trim())
+		) {
+			cleanBefore.pop();
+			while (cleanBefore.length > 0 && cleanBefore[cleanBefore.length - 1].trim() === "") {
+				cleanBefore.pop();
+			}
+		}
+	} else if (
+		cleanBefore.length > 0 &&
+		HORIZONTAL_RULE_RE.test(cleanBefore[cleanBefore.length - 1].trim()) &&
+		HORIZONTAL_RULE_RE.test(cleanTail[0].trim())
+	) {
+		// Prevent duplicate consecutive horizontal rules (`---` followed immediately by `---`)
+		cleanTail.shift();
+		while (cleanTail.length > 0 && cleanTail[0].trim() === "") {
+			cleanTail.shift();
+		}
+	}
+
+	const outLines: string[] = [];
+	if (cleanBefore.length > 0 && cleanTail.length > 0) {
+		outLines.push(...cleanBefore, "", ...cleanTail);
+	} else if (cleanBefore.length > 0) {
+		outLines.push(...cleanBefore);
+	} else if (cleanTail.length > 0) {
+		outLines.push(...cleanTail);
+	}
+
+	let joined = outLines.join(eol);
+	if (originalEndedWithNewline && joined.length > 0 && !joined.endsWith(eol)) {
+		joined += eol;
+	}
+	return joined;
+}
+
 /**
  * Extracts the target slide into a standalone sub-note and builds the updated original Markdown
  * containing ONLY `<hashes> [[<subnoteRelPathNoExt>|<Original Heading Text>]]` in place of the section.
@@ -664,6 +773,111 @@ export function replaceArchivedSectionInBaselineMarkdown(
 		lineStart,
 		bounds.preservedTailStart,
 		archivedHeadingLine,
+		endedWithNewline,
+		eol
+	);
+
+	return { text: updated, changed: updated !== baselineMarkdown };
+}
+
+/**
+ * Permanently removes the target heading section (and any nested subsections) from a Markdown
+ * document while preserving clean section separator (`---`) and `<details>` boundaries.
+ */
+export function deleteSlideSection(
+	markdown: string,
+	targetLineStart: number
+): DeleteSlideResult {
+	const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
+	const normalized = markdown.replace(/\r\n/g, "\n");
+	const originalEndedWithNewline = normalized.endsWith("\n");
+	const lines = normalized.split("\n");
+
+	if (targetLineStart < 0 || targetLineStart >= lines.length) {
+		return { ok: false, reason: "Current slide heading line not found in file." };
+	}
+
+	const headingLine = lines[targetLineStart];
+	const hMatch = headingLine.match(ATX_HEADING_RE);
+	if (!hMatch) {
+		return { ok: false, reason: "Current slide has no Markdown heading to delete." };
+	}
+
+	const level = hMatch[1].length;
+	const rawTitle = hMatch[2].replace(/\s+#+\s*$/, "").trim();
+	if (!rawTitle) {
+		return { ok: false, reason: "Current slide heading is empty." };
+	}
+
+	const allHeadings = extractHeadingsFromMarkdown(normalized);
+	if (level === 1 && allHeadings.filter((h) => h.level === 1).length <= 1) {
+		return {
+			ok: false,
+			reason: "Cannot delete the main document title (H1); navigate to a subsection.",
+		};
+	}
+
+	const bounds = analyzeSectionBounds(lines, targetLineStart, level, allHeadings);
+	const updatedOriginalMarkdown = rebuildOriginalWithoutSection(
+		lines,
+		targetLineStart,
+		bounds.sectionEndExclusive,
+		originalEndedWithNewline,
+		eol
+	);
+
+	return {
+		ok: true,
+		level,
+		rawTitle,
+		updatedOriginalMarkdown,
+	};
+}
+
+/**
+ * Mirrors an explicit slide deletion (`S`) inside an existing baseline snapshot so Henri's own
+ * deletion never spawns a fake red virtual deleted slide when other slides still have unread diffs.
+ */
+export function removeSectionInBaselineMarkdown(
+	baselineMarkdown: string,
+	candidateHeadings: Array<{ level: number; title: string }>
+): { text: string; changed: boolean } {
+	if (!baselineMarkdown || candidateHeadings.length === 0) {
+		return { text: baselineMarkdown, changed: false };
+	}
+
+	const eol = baselineMarkdown.includes("\r\n") ? "\r\n" : "\n";
+	const normalized = baselineMarkdown.replace(/\r\n/g, "\n");
+	const endedWithNewline = normalized.endsWith("\n");
+	const lines = normalized.split("\n");
+	const allHeadings = extractHeadingsFromMarkdown(normalized);
+	if (allHeadings.length === 0) {
+		return { text: baselineMarkdown, changed: false };
+	}
+
+	let matchedHeading: { level: number; position: { start: { line: number } } } | null = null;
+	for (const cand of candidateHeadings) {
+		const targetNorm = normalizeTitle(cand.title);
+		if (!targetNorm) continue;
+		matchedHeading =
+			allHeadings.find(
+				(h) => h.level === cand.level && normalizeTitle(h.heading) === targetNorm
+			) ||
+			allHeadings.find((h) => normalizeTitle(h.heading) === targetNorm) ||
+			null;
+		if (matchedHeading) break;
+	}
+
+	if (!matchedHeading) {
+		return { text: baselineMarkdown, changed: false };
+	}
+
+	const lineStart = matchedHeading.position.start.line;
+	const bounds = analyzeSectionBounds(lines, lineStart, matchedHeading.level, allHeadings);
+	const updated = rebuildOriginalWithoutSection(
+		lines,
+		lineStart,
+		bounds.sectionEndExclusive,
 		endedWithNewline,
 		eol
 	);

@@ -2062,6 +2062,11 @@ body.is-dynamic-slides-active {
 	background-color: rgba(250, 204, 21, 0.24) !important;
 }
 
+.slideflow-dock-btn.slideflow-delete-btn:hover {
+	background-color: rgba(220, 38, 38, 0.14) !important;
+	color: #dc2626 !important;
+}
+
 /* Persistent clickable highlight for saved selection comments (amber — distinct from green/red diffs) */
 mark.slideflow-comment-mark {
 	background-color: rgba(250, 204, 21, 0.28) !important;
