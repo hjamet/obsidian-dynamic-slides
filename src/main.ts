@@ -17,11 +17,18 @@ import {
 	buildNoteDiffContext,
 	DEFAULT_BLOCK_DIFF_THRESHOLD,
 	DeletedSectionItem,
+	diffSingleSlideMarkdown,
+	hashText,
 	normalizeTitle,
 	NoteDiffContext,
 	SlideDiffInfo,
 } from "./diffEngine";
-import { BaselinesStore, normalizeVaultPath } from "./baselinesStore";
+import {
+	applyLineReplacementsToText,
+	BaselinesStore,
+	LineReplacementSpec,
+	normalizeVaultPath,
+} from "./baselinesStore";
 import {
 	AnchorRect,
 	ExtractedCommentContext,
@@ -248,6 +255,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private liveReloadTimerId: number | null = null;
 	private isArchivingSlide: boolean = false;
 	private isDeletingSlide: boolean = false;
+	private diffJumpSeq: number = 0;
 
 	async onload() {
 		console.log("Loading SlideFlow plugin");
@@ -2647,7 +2655,13 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	private toggleDiffMode() {
-		if (!this.activeDiffContext || this.activeDiffContext.totalDirtySlides === 0) {
+		const hasAnyVisualDiff = Boolean(
+			this.activeDiffContext &&
+				(this.activeDiffContext.totalDirtySlides > 0 ||
+					this.activeDiffContext.deletedSections.length > 0 ||
+					Array.from(this.activeDiffContext.slideDiffs.values()).some((s) => s.hasChanges))
+		);
+		if (!hasAnyVisualDiff) {
 			new Notice("No unread diff on this note.");
 			return;
 		}
@@ -2867,7 +2881,7 @@ export default class SlideFlowPlugin extends Plugin {
 		}
 
 		// Record changed lines so an active unread baseline stays in sync with Henri's manual highlight
-		const lineReplacements: Array<{ before: string; after: string }> = [];
+		const lineReplacements: LineReplacementSpec[] = [];
 		if (
 			typeof result.affectedLineStart === "number" &&
 			typeof result.affectedLineEnd === "number"
@@ -2876,23 +2890,32 @@ export default class SlideFlowPlugin extends Plugin {
 			const newLines = result.updatedMarkdown.replace(/\r\n/g, "\n").split("\n");
 			for (let i = result.affectedLineStart; i <= result.affectedLineEnd; i++) {
 				if (oldLines[i] !== undefined && newLines[i] !== undefined && oldLines[i] !== newLines[i]) {
-					lineReplacements.push({ before: oldLines[i], after: newLines[i] });
+					lineReplacements.push({ before: oldLines[i], after: newLines[i], lineIndex: i });
 				}
 			}
 		}
 
+		const prevNode = this.currentNode;
+		const prevDiffEnabled = this.diffEnabled;
+		const prevSlideDiff = this.activeDiffContext?.slideDiffs.get(prevNode.id) ?? null;
+		const prevBaselineMarkdown = this.activeDiffContext?.baselineMarkdown ?? null;
+		const keepCommentValidatedVisualDiff = Boolean(
+			prevSlideDiff && prevSlideDiff.hasChanges && prevSlideDiff.validatedByComment
+		);
+
 		this.activeLoadedMarkdown = result.updatedMarkdown;
 		await this.app.vault.modify(abstractFile, result.updatedMarkdown);
 
-		if (lineReplacements.length > 0 && this.baselinesStore.hasUnreadBaseline(abstractFile.path)) {
+		if (
+			lineReplacements.length > 0 &&
+			(this.baselinesStore.hasUnreadBaseline(abstractFile.path) || Boolean(this.activeDiffContext))
+		) {
 			await this.baselinesStore
 				.syncLineReplacementsInBaseline(abstractFile.path, lineReplacements)
 				.catch((err) => console.error("[SlideFlow] Failed syncing highlight to baseline:", err));
 		}
 
 		const parsed = parseMarkdownSections(result.updatedMarkdown);
-		const prevNode = this.currentNode;
-		const prevDiffEnabled = this.diffEnabled;
 		this.rootNode = parsed.root;
 		this.flatNodes = parsed.flatNodes;
 
@@ -2901,11 +2924,71 @@ export default class SlideFlowPlugin extends Plugin {
 			result.updatedMarkdown,
 			this.flatNodes
 		);
-		this.activeDiffContext = diffInit.ctx;
-		this.diffEnabled = diffInit.ctx ? prevDiffEnabled : false;
+		let nextDiffCtx = diffInit.ctx;
 
 		const matched = this.findMatchingNodeAfterReload(this.flatNodes, prevNode);
-		this.currentNode = this.resolveNavigableTarget(matched) || matched || this.rootNode;
+		const nextNode = this.resolveNavigableTarget(matched) || matched || this.rootNode;
+
+		// Preserve comment-validated visual diffs while Henri is still reading this slide:
+		// commenting already persisted `seenSlides` (or purged the last dirty slide from
+		// `_agents/unread_baselines.json`), so recomputing solely from disk would otherwise
+		// make the current slide's rendered diffs vanish immediately when pressing `H`.
+		if (keepCommentValidatedVisualDiff && prevSlideDiff && nextNode) {
+			const existingNextInfo = nextDiffCtx?.slideDiffs.get(nextNode.id);
+			if (!existingNextInfo || !existingNextInfo.hasChanges) {
+				const updatedOldMd =
+					prevSlideDiff.rawOldMarkdown !== null
+						? applyLineReplacementsToText(
+								prevSlideDiff.rawOldMarkdown,
+								lineReplacements.map(({ before, after }) => ({ before, after }))
+							).text
+						: null;
+				const updatedNewMd = nextNode.rawOwnMarkdown.replace(/\r\n/g, "\n").trim();
+				const recomputed = diffSingleSlideMarkdown(
+					updatedOldMd,
+					updatedNewMd,
+					this.settings.blockDiffThreshold
+				);
+				if (recomputed.hasChanges) {
+					const preservedInfo: SlideDiffInfo = {
+						slideKey: prevSlideDiff.slideKey,
+						hasChanges: true,
+						validatedByComment: true,
+						diffMarkdown: recomputed.diffMarkdown,
+						rawNewMarkdown: updatedNewMd,
+						rawOldMarkdown: updatedOldMd,
+						addedCount: recomputed.addedCount,
+						removedCount: recomputed.removedCount,
+						currentHash: hashText(updatedNewMd),
+					};
+					if (!nextDiffCtx) {
+						const slideDiffs = new Map<string, SlideDiffInfo>();
+						slideDiffs.set(nextNode.id, preservedInfo);
+						nextDiffCtx = {
+							notePath: normalizeVaultPath(abstractFile.path),
+							baselineMarkdown: prevBaselineMarkdown ?? "",
+							slideDiffs,
+							dirtySlideKeys: [],
+							currentHashesByKey: {
+								[preservedInfo.slideKey]: preservedInfo.currentHash,
+							},
+							descendantDirtyNodeIds: new Set<string>(),
+							deletedSections: [],
+							inlineDeletedByParentId: new Map<string, DeletedSectionItem[]>(),
+							totalDirtySlides: 0,
+						};
+					} else {
+						nextDiffCtx.slideDiffs.set(nextNode.id, preservedInfo);
+						nextDiffCtx.currentHashesByKey[preservedInfo.slideKey] =
+							preservedInfo.currentHash;
+					}
+				}
+			}
+		}
+
+		this.activeDiffContext = nextDiffCtx;
+		this.diffEnabled = nextDiffCtx ? prevDiffEnabled : false;
+		this.currentNode = nextNode;
 
 		if (this.activeModal && this.currentNode) {
 			await this.activeModal.refreshSlideInPlace(
@@ -3516,49 +3599,102 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	private jumpToNextDiffSlide() {
-		this.jumpToDiffSlide(1);
+		void this.jumpToDiffSlide(1);
 	}
 
 	private jumpToPrevDiffSlide() {
-		this.jumpToDiffSlide(-1);
+		void this.jumpToDiffSlide(-1);
 	}
 
-	private jumpToDiffSlide(direction: 1 | -1) {
+	private async jumpToDiffSlide(direction: 1 | -1): Promise<void> {
+		const seq = ++this.diffJumpSeq;
 		const dirtyIds = this.getDirtyNodeIdSet();
 		if (!this.activeDiffContext || dirtyIds.size === 0) {
-			new Notice("All diffs in this note are already validated.");
+			if (direction === 1) {
+				this.nextSlide();
+			} else {
+				new Notice("All diffs in this note are already validated.");
+			}
 			return;
 		}
 		const n = this.flatNodes.length;
 		if (n === 0) return;
 		const currIdx = this.flatNodes.findIndex((node) => node.id === this.currentNode?.id);
-		const startIdx = currIdx >= 0 ? currIdx : (direction === 1 ? -1 : n);
+		const startIdx = currIdx >= 0 ? currIdx : direction === 1 ? -1 : n;
 		const skipRoot = n > 1;
 
+		// 1. Prefer navigating to another slide that still has an unvalidated diff and scrolling straight to its first diff
 		for (let offset = 1; offset <= n; offset++) {
 			const idx = ((startIdx + direction * offset) % n + n) % n;
 			const cand = this.flatNodes[idx];
 			if (skipRoot && cand.level === 0) continue;
-			if (dirtyIds.has(cand.id)) {
-				const target = this.resolveNavigableTarget(cand) || cand;
-				if (!this.diffEnabled) {
-					this.diffEnabled = true;
-				}
-				const wrapped =
-					currIdx >= 0 &&
-					((direction === 1 && idx < currIdx) || (direction === -1 && idx > currIdx));
-				void this.goToNode(target, "jump", "start");
-				if (wrapped) {
-					new Notice(
-						direction === 1
-							? "Wrapped to an earlier unvalidated diff."
-							: "Wrapped to a later unvalidated diff."
-					);
+			if (!dirtyIds.has(cand.id)) continue;
+
+			const target = this.resolveNavigableTarget(cand) || cand;
+			if (target.id === this.currentNode?.id) continue;
+
+			if (!this.diffEnabled) {
+				this.diffEnabled = true;
+			}
+			const wrapped =
+				currIdx >= 0 &&
+				((direction === 1 && idx < currIdx) || (direction === -1 && idx > currIdx));
+			await this.goToNode(target, "jump", "start");
+			if (seq === this.diffJumpSeq && this.activeModal && this.currentNode?.id === target.id) {
+				await this.activeModal.scrollToFirstDiff({ onlyIfOffscreen: false });
+			}
+			if (wrapped && seq === this.diffJumpSeq) {
+				new Notice(
+					direction === 1
+						? "Wrapped to an earlier unvalidated diff."
+						: "Wrapped to a later unvalidated diff."
+				);
+			}
+			return;
+		}
+
+		// 2. If only the current slide itself still has an unvalidated diff, reveal/scroll to its
+		//    first diff when hidden or off-screen; otherwise advance to the next slide on Ctrl+→.
+		const currentHasUnvalidatedDiff = Boolean(
+			this.currentNode &&
+				(dirtyIds.has(this.currentNode.id) ||
+					Array.from(dirtyIds).some((id) => {
+						const dirtyNode = this.flatNodes.find((fn) => fn.id === id) || null;
+						return dirtyNode && this.resolveNavigableTarget(dirtyNode)?.id === this.currentNode?.id;
+					}))
+		);
+
+		if (currentHasUnvalidatedDiff && this.activeModal && this.currentNode) {
+			if (!this.diffEnabled) {
+				this.diffEnabled = true;
+				await this.activeModal.refreshSlideInPlace(
+					this.currentNode,
+					this.activeSourcePath,
+					this.buildSlideRenderDecoration(this.currentNode)
+				);
+				this.updateCockpitUI();
+				this.applyCurrentSlideHighlights();
+				if (seq === this.diffJumpSeq) {
+					await this.activeModal.scrollToFirstDiff({ onlyIfOffscreen: false });
 				}
 				return;
 			}
+			if (this.activeModal.isMediaZoomActive()) {
+				this.activeModal.closeMediaZoom(false);
+				await this.activeModal.scrollToFirstDiff({ onlyIfOffscreen: false });
+				return;
+			}
+			const scrolled = await this.activeModal.scrollToFirstDiff({ onlyIfOffscreen: true });
+			if (scrolled) {
+				return;
+			}
 		}
-		new Notice("All diffs in this note are already validated.");
+
+		if (direction === 1) {
+			this.nextSlide();
+		} else {
+			new Notice("All diffs in this note are already validated.");
+		}
 	}
 
 	private openCommentModal(

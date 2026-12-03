@@ -31,6 +31,83 @@ const MEDIA_SELECTOR = [
 	"[class*='block-language-']:not(.callout)"
 ].join(", ");
 
+const PRIMARY_DIFF_SELECTOR = [
+	"ins.dv-ins",
+	"del.dv-del",
+	".dv-block-ins",
+	".dv-block-del",
+	"pre.dv-pre-ins",
+	"pre.dv-pre-del",
+	".slideflow-deleted-sections",
+	".dynamic-slides-child-heading.is-deleted-child-heading",
+].join(", ");
+
+const FALLBACK_DIFF_SELECTOR =
+	".dynamic-slides-child-heading.slideflow-heading-has-diff, .slideflow-link-has-diff";
+
+export interface DiffScrollGeometryInput {
+	scrollTop: number;
+	scrollHeight: number;
+	clientHeight: number;
+	offsetHeight: number;
+	containerRectTop: number;
+	containerRectHeight: number;
+	diffRectTop: number;
+	diffRectHeight: number;
+	paddingTop: number;
+	paddingBottom: number;
+	lineHeight: number;
+	tolerance: number;
+	onlyIfOffscreen: boolean;
+}
+
+export function computeFirstDiffScrollTarget(input: DiffScrollGeometryInput): {
+	shouldScroll: boolean;
+	targetTop: number;
+} {
+	const maxScrollTop = Math.max(0, input.scrollHeight - input.clientHeight);
+	if (maxScrollTop <= 1) {
+		return { shouldScroll: false, targetTop: input.scrollTop };
+	}
+
+	const scaleY =
+		input.offsetHeight > 0 && input.containerRectHeight > 0
+			? input.containerRectHeight / input.offsetHeight
+			: 1;
+	const relTop = (input.diffRectTop - input.containerRectTop) / scaleY + input.scrollTop;
+	const diffHeight = input.diffRectHeight / scaleY;
+
+	const contextMargin = input.paddingTop + input.lineHeight;
+	const targetTop = Math.max(0, Math.min(maxScrollTop, Math.round(relTop - contextMargin)));
+
+	const innerHeight = Math.max(
+		input.lineHeight,
+		input.clientHeight - input.paddingTop - input.paddingBottom
+	);
+	const requiredVisibleHeight = Math.min(diffHeight, Math.max(input.lineHeight, innerHeight * 0.5));
+	const viewTop = input.scrollTop + input.paddingTop;
+	const viewBottom = input.scrollTop + input.clientHeight - input.paddingBottom;
+
+	if (input.onlyIfOffscreen) {
+		const isAlreadyVisible =
+			relTop >= viewTop - input.lineHeight && relTop + requiredVisibleHeight <= viewBottom;
+		if (isAlreadyVisible || Math.abs(targetTop - input.scrollTop) <= input.tolerance) {
+			return { shouldScroll: false, targetTop: input.scrollTop };
+		}
+		return { shouldScroll: true, targetTop };
+	}
+
+	const comfortBottom = viewBottom - 2 * input.lineHeight;
+	const alreadyComfortablyAtTop =
+		input.scrollTop <= input.tolerance &&
+		relTop + requiredVisibleHeight <= comfortBottom &&
+		relTop <= input.paddingTop + innerHeight * 0.5;
+	if (alreadyComfortablyAtTop || Math.abs(targetTop - input.scrollTop) <= input.tolerance) {
+		return { shouldScroll: false, targetTop: input.scrollTop };
+	}
+	return { shouldScroll: true, targetTop };
+}
+
 export interface CockpitBarState {
 	hasNoteDiff: boolean;
 	diffEnabled: boolean;
@@ -212,7 +289,7 @@ export class PresentationModal extends Component {
 
 		this.diffToggleBtnEl = actionDockEl.createEl("button", {
 			cls: "slideflow-dock-btn slideflow-diff-btn",
-			attr: { type: "button", title: "Toggle diff view (D · Ctrl+→ or N next diff · Ctrl+← slide start / prev slide)" }
+			attr: { type: "button", title: "Toggle diff view (D · Ctrl+→ or N next diff & scroll, or next slide · Ctrl+← slide start / prev slide)" }
 		});
 		this.diffToggleBtnEl.innerHTML = `<span>Diff</span> <strong>D</strong>`;
 		this.diffToggleBtnEl.style.display = "none";
@@ -1450,6 +1527,77 @@ export class PresentationModal extends Component {
 		} else if (this.contentEl) {
 			this.contentEl.scrollTop = 0;
 		}
+		return true;
+	}
+
+	/**
+	 * Scrolls the slide viewport smoothly so the first rendered diff element in document order
+	 * (`.dv-ins`, `.dv-del`, `.dv-block-ins`, `.dv-block-del`, `.dv-pre-*`, deleted child heading,
+	 * or dirty link/heading indicator) sits comfortably in the upper reading zone.
+	 */
+	public async scrollToFirstDiff(opts?: { onlyIfOffscreen?: boolean }): Promise<boolean> {
+		if (!this.contentEl || !this.contentEl.isConnected) return false;
+
+		await new Promise<void>((resolve) => {
+			if (typeof requestAnimationFrame === "function") {
+				requestAnimationFrame(() => resolve());
+			} else {
+				resolve();
+			}
+		});
+
+		if (!this.contentEl || !this.contentEl.isConnected) return false;
+
+		const diffEl =
+			this.contentEl.querySelector<HTMLElement>(PRIMARY_DIFF_SELECTOR) ??
+			this.contentEl.querySelector<HTMLElement>(FALLBACK_DIFF_SELECTOR);
+		if (!diffEl) return false;
+
+		let anc: HTMLElement | null = diffEl.parentElement;
+		while (anc && anc !== this.contentEl) {
+			if (anc.tagName.toLowerCase() === "details" && !(anc as HTMLDetailsElement).open) {
+				(anc as HTMLDetailsElement).open = true;
+			}
+			anc = anc.parentElement;
+		}
+
+		const container = this.contentEl;
+		const containerRect = container.getBoundingClientRect();
+		const diffRect = diffEl.getBoundingClientRect();
+		const cs = window.getComputedStyle(container);
+		const paddingTop = parseFloat(cs.paddingTop) || 0;
+		const paddingBottom = parseFloat(cs.paddingBottom) || 0;
+		const fontSize = parseFloat(cs.fontSize) || 16;
+		const parsedLineHeight = parseFloat(cs.lineHeight);
+		const lineHeight =
+			Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
+				? parsedLineHeight
+				: fontSize * 1.6;
+
+		const plan = computeFirstDiffScrollTarget({
+			scrollTop: container.scrollTop,
+			scrollHeight: container.scrollHeight,
+			clientHeight: container.clientHeight,
+			offsetHeight: container.offsetHeight,
+			containerRectTop: containerRect.top,
+			containerRectHeight: containerRect.height,
+			diffRectTop: diffRect.top,
+			diffRectHeight: diffRect.height,
+			paddingTop,
+			paddingBottom,
+			lineHeight,
+			tolerance: this.getScrollTopTolerance(),
+			onlyIfOffscreen: Boolean(opts?.onlyIfOffscreen),
+		});
+
+		if (!plan.shouldScroll) {
+			return false;
+		}
+
+		await this.animateScrollTo(
+			plan.targetTop,
+			Math.min(360, Math.round(this.scrollDurationMs * 0.4))
+		);
 		return true;
 	}
 

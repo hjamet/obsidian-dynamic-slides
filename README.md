@@ -1,6 +1,6 @@
 # Dynamic Section Slides for Obsidian
 
-[![Version](https://img.shields.io/badge/version-2.20.0-blue.svg)](manifest.json)
+[![Version](https://img.shields.io/badge/version-2.24.0-blue.svg)](manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-v0.15.0%2B-purple.svg)](https://obsidian.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -46,10 +46,11 @@
 | `Right Arrow` / `Space` / `PageDown` | **Next Step / Slide** | Scrolls down if overflow exists; steps through media zoom; advances to next slide. |
 | `Left Arrow` / `Shift + Space` / `PageUp` | **Previous Step / Slide** | Reverses through media zoom; scrolls up; returns to previous slide. |
 | `Ctrl + Left Arrow` (`Cmd + ←`) | **Start of Slide / Previous Slide** | Returns smoothly to the very top of the current slide (resetting scroll, zoom, and reading focus), or jumps directly to the start of the previous slide if already at the top. |
-| `Ctrl + Right Arrow` / `Ctrl + Down Arrow` / `N` | **Next Unvalidated Diff** | Jumps directly to the next slide containing unvalidated diffs. |
-| `Ctrl + Up Arrow` | **Previous Unvalidated Diff** | Jumps to the previous slide containing unvalidated diffs. |
+| `Ctrl + Right Arrow` / `Ctrl + Down Arrow` / `N` | **Next Unvalidated Diff / Next Slide** | Jumps to the next slide with unvalidated diffs and scrolls straight to its first diff; when no unvalidated diffs remain in the note, simply advances to the next slide. |
+| `Ctrl + Up Arrow` | **Previous Unvalidated Diff** | Jumps to the previous slide containing unvalidated diffs and scrolls to its first diff. |
 | `Down Arrow` / `Up Arrow` | **Reading Focus / Table Row** | Steps focus across blocks (or table rows in Table Zoom); press `Tab`/`Enter` to focus and open links. |
 | `A` | **Archive Slide** | Immediately moves the current slide (and nested subsections) into a dedicated sub-note, replaces the section with `<hashes> [[<sub-note>\|<Original Heading>]]`, and validates the sub-note diff right away. |
+| `S` | **Delete Slide** | Opens a keyboard-first confirmation modal (`Enter` to confirm, `Esc` to cancel) to permanently delete the current slide section from the note while keeping unread baselines synchronized. |
 | `H` | **Highlight** | Toggles persistent `==highlight==` directly in the source Markdown note. |
 | `C` / `V` | **Text / Voice Comment** | Adds a text comment (`C`) or Faster-Whisper voice comment (`V`) on the current selection, block, or slide. |
 | `D` | **Toggle Diff View** | Toggles live AST diff rendering when unread diffs exist on the note. |

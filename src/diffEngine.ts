@@ -402,6 +402,88 @@ function wrapBlockSpan(block: string, isInsert: boolean): string {
 	return `<div class="dv-block-${tag}">\n\n${block}\n\n</div>`;
 }
 
+interface HighlightParseResult {
+	clean: string;
+	marks: boolean[];
+	hasMarks: boolean;
+}
+
+/**
+ * Strips balanced Obsidian `==...==` highlight delimiters outside inline code, math, and links,
+ * returning the clean text together with a per-character highlight mask so highlighting (`H`)
+ * never spawns fake diffs or splits `==` delimiters across `<ins>`/`<del>` tags.
+ */
+export function parseHighlightMarks(text: string): HighlightParseResult {
+	if (!text.includes("==")) {
+		return { clean: text, marks: [], hasMarks: false };
+	}
+
+	const protectedSpans: Array<[number, number]> = [];
+	const protRe =
+		/\$\$[\s\S]*?\$\$|(?<!\$)\$(?!\$)[^\n$]+?(?<!\$)\$(?!\$)|`[^`\n]+`|!?\[\[[^\]]+\]\]|!?\[[^\]\n]+\]\([^)\n]+\)/g;
+	let pm: RegExpExecArray | null;
+	while ((pm = protRe.exec(text)) !== null) {
+		protectedSpans.push([pm.index, pm.index + pm[0].length]);
+	}
+
+	const isProtected = (pos: number): boolean => {
+		for (let k = 0; k < protectedSpans.length; k++) {
+			const [s, e] = protectedSpans[k];
+			if (pos >= s && pos < e) return true;
+			if (s > pos) break;
+		}
+		return false;
+	};
+
+	const delimPositions: number[] = [];
+	for (let i = 0; i < text.length - 1; i++) {
+		if (
+			text[i] === "=" &&
+			text[i + 1] === "=" &&
+			text[i - 1] !== "=" &&
+			text[i + 2] !== "=" &&
+			!isProtected(i)
+		) {
+			delimPositions.push(i);
+			i++;
+		}
+	}
+
+	const pairCount = Math.floor(delimPositions.length / 2);
+	if (pairCount === 0) {
+		return { clean: text, marks: [], hasMarks: false };
+	}
+
+	const pairedDelims = new Set<number>();
+	for (let p = 0; p < pairCount * 2; p++) {
+		pairedDelims.add(delimPositions[p]);
+	}
+
+	let clean = "";
+	const marks: boolean[] = [];
+	let inMark = false;
+	let hasAnyMark = false;
+	for (let i = 0; i < text.length; i++) {
+		if (pairedDelims.has(i)) {
+			inMark = !inMark;
+			i++;
+			continue;
+		}
+		clean += text[i];
+		marks.push(inMark);
+		if (inMark) hasAnyMark = true;
+	}
+
+	return { clean, marks, hasMarks: hasAnyMark };
+}
+
+function stripHighlightMarkersForCompare(block: string): string {
+	if (/^ {0,3}(`{3,}|~{3,})/.test(block)) {
+		return block;
+	}
+	return parseHighlightMarks(block).clean;
+}
+
 function diffTwoBlocks(
 	oldB: string,
 	newB: string,
@@ -411,6 +493,10 @@ function diffTwoBlocks(
 
 	if (/^ {0,3}(`{3,}|~{3,})/.test(oldB) || /^ {0,3}(`{3,}|~{3,})/.test(newB)) {
 		return null;
+	}
+	// Highlight-only changes (`==...==`) never spawn fake diffs (including inside tables/callouts)
+	if (stripHighlightMarkersForCompare(oldB) === stripHighlightMarkersForCompare(newB)) {
+		return { out: newB, ins: 0, del: 0 };
 	}
 	// Tables: compare as full blocks so Markdown table structure never breaks
 	if (/^\|.*\|/.test(oldB) || /^\|.*\|/.test(newB)) {
@@ -459,13 +545,19 @@ function diffTwoBlocks(
 		return { out: reQuoted, ins: sub.ins, del: sub.del };
 	}
 
-	const aToks = tokenizeWordsProtectingMath(oldBody);
-	const bToks = tokenizeWordsProtectingMath(newBody);
+	const oldParsed = parseHighlightMarks(oldBody);
+	const newParsed = parseHighlightMarks(newBody);
+	if (oldParsed.clean === newParsed.clean) {
+		return { out: `${prefix}${newBody}`, ins: 0, del: 0 };
+	}
+
+	const aToks = tokenizeWordsProtectingMath(oldParsed.clean);
+	const bToks = tokenizeWordsProtectingMath(newParsed.clean);
 	const ops = computeOpcodes(aToks, bToks);
 
 	let equalChars = 0;
-	const totalOldChars = oldBody.length || 1;
-	const totalNewChars = newBody.length || 1;
+	const totalOldChars = oldParsed.clean.length || 1;
+	const totalNewChars = newParsed.clean.length || 1;
 	for (const op of ops) {
 		if (op.tag === "equal") {
 			equalChars += aToks.slice(op.i1, op.i2).join("").length;
@@ -476,12 +568,45 @@ function diffTwoBlocks(
 		return null;
 	}
 
+	const bTokenStarts: number[] = [];
+	const bTokenEnds: number[] = [];
+	if (newParsed.hasMarks) {
+		let cursor = 0;
+		for (let idx = 0; idx < bToks.length; idx++) {
+			bTokenStarts.push(cursor);
+			cursor += bToks[idx].length;
+			bTokenEnds.push(cursor);
+		}
+	}
+
+	const renderNewSlice = (j1: number, j2: number): string => {
+		if (j1 >= j2) return "";
+		if (!newParsed.hasMarks || bTokenEnds[j2 - 1] !== undefined && bTokenEnds[bTokenEnds.length - 1] !== newParsed.clean.length) {
+			return bToks.slice(j1, j2).join("");
+		}
+		const startChar = bTokenStarts[j1];
+		const endChar = bTokenEnds[j2 - 1];
+		let outSeg = "";
+		let runStart = startChar;
+		let runMark = Boolean(newParsed.marks[startChar]);
+		for (let c = startChar + 1; c <= endChar; c++) {
+			const curMark = c < endChar ? Boolean(newParsed.marks[c]) : !runMark;
+			if (curMark !== runMark) {
+				const chunk = newParsed.clean.slice(runStart, c);
+				outSeg += runMark ? `<mark>${chunk}</mark>` : chunk;
+				runStart = c;
+				runMark = curMark;
+			}
+		}
+		return outSeg;
+	};
+
 	let out = prefix;
 	let ins = 0;
 	let del = 0;
 	for (const op of ops) {
 		if (op.tag === "equal") {
-			out += aToks.slice(op.i1, op.i2).join("");
+			out += renderNewSlice(op.j1, op.j2);
 		} else if (op.tag === "delete") {
 			const seg = aToks.slice(op.i1, op.i2).join("");
 			if (seg.trim()) {
@@ -491,25 +616,25 @@ function diffTwoBlocks(
 				out += seg;
 			}
 		} else if (op.tag === "insert") {
-			const seg = bToks.slice(op.j1, op.j2).join("");
-			if (seg.trim()) {
-				out += `<ins class="dv-ins">${seg}</ins>`;
+			const rawSeg = bToks.slice(op.j1, op.j2).join("");
+			if (rawSeg.trim()) {
+				out += `<ins class="dv-ins">${renderNewSlice(op.j1, op.j2)}</ins>`;
 				ins++;
 			} else {
-				out += seg;
+				out += renderNewSlice(op.j1, op.j2);
 			}
 		} else if (op.tag === "replace") {
 			const delSeg = aToks.slice(op.i1, op.i2).join("");
-			const insSeg = bToks.slice(op.j1, op.j2).join("");
+			const rawInsSeg = bToks.slice(op.j1, op.j2).join("");
 			if (delSeg.trim()) {
 				out += `<del class="dv-del">${delSeg}</del>`;
 				del++;
 			}
-			if (delSeg.trim() && insSeg.trim()) {
+			if (delSeg.trim() && rawInsSeg.trim()) {
 				out += " ";
 			}
-			if (insSeg.trim()) {
-				out += `<ins class="dv-ins">${insSeg}</ins>`;
+			if (rawInsSeg.trim()) {
+				out += `<ins class="dv-ins">${renderNewSlice(op.j1, op.j2)}</ins>`;
 				ins++;
 			}
 		}
@@ -529,7 +654,7 @@ function titleSimilarity(a: string, b: string): number {
 	return inter / Math.max(setA.size, setB.size);
 }
 
-function diffSingleSlideMarkdown(
+export function diffSingleSlideMarkdown(
 	oldSlideMd: string | null,
 	newSlideMd: string,
 	blockDiffThreshold: number
@@ -608,7 +733,9 @@ function diffSingleSlideMarkdown(
 
 	const oBlocks = splitSectionIntoBlocks(oldBodyLines);
 	const nBlocks = splitSectionIntoBlocks(newBodyLines);
-	const ops = computeOpcodes(oBlocks, nBlocks);
+	const oBlockKeys = oBlocks.map(stripHighlightMarkersForCompare);
+	const nBlockKeys = nBlocks.map(stripHighlightMarkersForCompare);
+	const ops = computeOpcodes(oBlockKeys, nBlockKeys);
 
 	for (const op of ops) {
 		if (op.tag === "equal") {

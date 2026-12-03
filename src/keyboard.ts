@@ -185,9 +185,9 @@ export class KeyboardNavigator {
 		}
 
 		// Ctrl+Arrow / Cmd+Arrow:
-		// - Ctrl+Right / Ctrl+Down -> Jump directly to next unvalidated diff slide
+		// - Ctrl+Right / Ctrl+Down -> Jump to next unvalidated diff slide & scroll to its first diff (or next slide if no diffs remain)
 		// - Ctrl+Left              -> Return to start of current slide, or start of previous slide if already at start
-		// - Ctrl+Up                -> Jump to previous unvalidated diff slide
+		// - Ctrl+Up                -> Jump to previous unvalidated diff slide & scroll to its first diff
 		if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && !evt.shiftKey) {
 			if (
 				evt.code === "ArrowRight" ||

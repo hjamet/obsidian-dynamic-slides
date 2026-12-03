@@ -2057,6 +2057,12 @@ body.is-dynamic-slides-active {
 	color: inherit;
 }
 
+/* Keep green diff identity clearly visible when a passage inside an added diff is highlighted (H) */
+.dynamic-slides-content ins.dv-ins mark:not(.slideflow-comment-mark),
+.dynamic-slides-content .dv-block-ins mark:not(.slideflow-comment-mark) {
+	box-shadow: inset 0 -2px 0 var(--sf-diff-ins-border);
+}
+
 .slideflow-dock-btn.slideflow-highlight-btn:hover,
 .slideflow-sel-btn.slideflow-sel-highlight-btn:hover {
 	background-color: rgba(250, 204, 21, 0.24) !important;

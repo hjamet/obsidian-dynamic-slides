@@ -46,6 +46,56 @@ export function normalizeVaultPath(p: string): string {
 	return p.replace(/\\/g, "/").replace(/^\/+/, "");
 }
 
+export interface LineReplacementSpec {
+	before: string;
+	after: string;
+	lineIndex?: number;
+}
+
+/**
+ * Applies exact line replacements to `raw` (preserving CRLF vs LF). When `rep.before`
+ * appears multiple times and `rep.lineIndex` is provided, picks the occurrence closest
+ * to `rep.lineIndex` so an identical line in another section is never modified by mistake.
+ */
+export function applyLineReplacementsToText(
+	raw: string,
+	replacements: LineReplacementSpec[]
+): { text: string; changed: boolean } {
+	if (!raw || replacements.length === 0) {
+		return { text: raw, changed: false };
+	}
+	const hasCrlf = raw.includes("\r\n");
+	const eol = hasCrlf ? "\r\n" : "\n";
+	const lines = raw.replace(/\r\n/g, "\n").split("\n");
+	let changed = false;
+
+	for (const rep of replacements) {
+		if (rep.before === rep.after) continue;
+		let chosenIdx = -1;
+		if (typeof rep.lineIndex === "number" && rep.lineIndex >= 0) {
+			let bestDist = Infinity;
+			for (let i = 0; i < lines.length; i++) {
+				if (lines[i] === rep.before) {
+					const dist = Math.abs(i - rep.lineIndex);
+					if (dist < bestDist) {
+						bestDist = dist;
+						chosenIdx = i;
+						if (dist === 0) break;
+					}
+				}
+			}
+		} else {
+			chosenIdx = lines.indexOf(rep.before);
+		}
+		if (chosenIdx !== -1) {
+			lines[chosenIdx] = rep.after;
+			changed = true;
+		}
+	}
+
+	return { text: changed ? lines.join(eol) : raw, changed };
+}
+
 export class BaselinesStore {
 	private app: App;
 	private cache: UnreadBaselinesPayload = { version: 1, notes: {} };
@@ -254,7 +304,7 @@ export class BaselinesStore {
 	 */
 	public syncLineReplacementsInBaseline(
 		notePath: string,
-		replacements: Array<{ before: string; after: string }>
+		replacements: LineReplacementSpec[]
 	): Promise<boolean> {
 		const norm = normalizeVaultPath(notePath);
 		if (replacements.length === 0) return Promise.resolve(false);
@@ -262,33 +312,18 @@ export class BaselinesStore {
 			const entry = data.notes[norm];
 			if (!entry) return { changed: false, result: false };
 
-			const applyToText = (raw: string): { text: string; changed: boolean } => {
-				const hasCrlf = raw.includes("\r\n");
-				const eol = hasCrlf ? "\r\n" : "\n";
-				const lines = raw.replace(/\r\n/g, "\n").split("\n");
-				let changed = false;
-				for (const rep of replacements) {
-					if (rep.before === rep.after) continue;
-					const idx = lines.indexOf(rep.before);
-					if (idx !== -1) {
-						lines[idx] = rep.after;
-						changed = true;
-					}
-				}
-				return { text: changed ? lines.join(eol) : raw, changed };
-			};
-
 			let anyChanged = false;
-			const baseRes = applyToText(entry.baseline);
+			const baseRes = applyLineReplacementsToText(entry.baseline, replacements);
 			if (baseRes.changed) {
 				entry.baseline = baseRes.text;
 				anyChanged = true;
 			}
 			if (entry.seenSlides) {
+				const seenReps = replacements.map(({ before, after }) => ({ before, after }));
 				for (const key of Object.keys(entry.seenSlides)) {
 					const rec = entry.seenSlides[key];
 					if (rec && typeof rec.text === "string" && rec.text.length > 0) {
-						const seenRes = applyToText(rec.text);
+						const seenRes = applyLineReplacementsToText(rec.text, seenReps);
 						if (seenRes.changed) {
 							rec.text = seenRes.text;
 							rec.hash = hashText(seenRes.text);
