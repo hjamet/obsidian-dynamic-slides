@@ -4,8 +4,8 @@
  * Gère les 4 portées distinctes sans jamais inclure de contenu hors écran ou masqué :
  * 1. `selection` : uniquement le passage surligné par l'utilisateur (avec ancien/nouveau si diff inclus).
  * 2. `zoom`      : uniquement l'élément zoomé actif (tableau, bloc de code, mermaid, image, iframe), sans le reste de la slide.
- * 3. `viewport`  : uniquement les blocs texte actuellement visibles dans le viewport de défilement de la slide
- *                  (exclut automatiquement les tableaux/images/codes masqués avant zoom et les paragraphes hors écran).
+ * 3. `viewport`  : uniquement les blocs actuellement visibles dans le viewport de défilement de la slide
+ *                  (exclut automatiquement les tableaux/codes/diagrammes masqués avant zoom et les blocs hors écran).
  */
 
 import { hashText, SlideDiffInfo } from "./diffEngine";
@@ -142,7 +142,12 @@ function serializeNode(node: Node, mode: "current" | "old", checkLiveVisibility:
 	if (tag === "hr") return "\n---\n";
 
 	if (tag === "img") {
-		const alt = el.getAttribute("alt") || "image";
+		const embedEl = el.closest(".image-embed");
+		const alt =
+			el.getAttribute("alt") ||
+			embedEl?.getAttribute("alt") ||
+			embedEl?.getAttribute("src") ||
+			"image";
 		const pdfAsset = el.getAttribute("data-sf-pdf-asset");
 		if (pdfAsset) {
 			return `![${alt}](slideflow-pdf-asset://${pdfAsset})`;
@@ -492,7 +497,7 @@ export function extractTableRowContext(
 
 /**
  * Collecte les éléments blocs feuilles visibles dans le viewport de défilement de `contentEl`.
- * Exclut automatiquement tous les éléments `display: none` (ex. tableaux/images/code masqués avant zoom).
+ * Exclut automatiquement tous les éléments `display: none` (ex. tableaux/codes/diagrammes masqués avant zoom).
  */
 function collectVisibleBlocks(containerEl: HTMLElement, viewTop: number, viewBottom: number): HTMLElement[] {
 	const results: HTMLElement[] = [];
@@ -536,8 +541,8 @@ function collectVisibleBlocks(containerEl: HTMLElement, viewTop: number, viewBot
 }
 
 /**
- * 3. Portée VIEWPORT / SLIDE : extrait uniquement le texte actuellement affiché à l'écran
- * (sans les tableaux/images/blocs de code masqués avant zoom, et limité à la fenêtre visible en cas de scroll).
+ * 3. Portée VIEWPORT / SLIDE : extrait uniquement le contenu actuellement affiché à l'écran
+ * (sans les tableaux/blocs de code/diagrammes masqués avant zoom, et limité à la fenêtre visible en cas de scroll).
  */
 export function extractVisibleSlideContext(
 	contentEl: HTMLElement,
@@ -715,6 +720,12 @@ export function findHoverableMarkdownBlock(
 			if (enclosingQuote && contentEl.contains(enclosingQuote) && isVisibleHoverCandidate(enclosingQuote)) {
 				return enclosingQuote;
 			}
+			if (curr.classList.contains("image-embed")) {
+				const innerImg = curr.querySelector<HTMLElement>("img:not(.emoji):not(.svg-icon)");
+				if (innerImg && isVisibleHoverCandidate(innerImg)) {
+					return innerImg;
+				}
+			}
 			if (isVisibleHoverCandidate(curr)) {
 				return curr;
 			}
@@ -748,8 +759,9 @@ export function getMarkdownBlockLabel(el: HTMLElement): string {
 		const langCls = Array.from(el.classList).find((c) => c.startsWith("block-language-"));
 		return langCls ? langCls.replace(/^block-language-/, "") : "Widget";
 	}
+	if (tag === "img" || el.classList.contains("image-embed")) return "Image";
 	if (el.matches(".pdf-embed, .internal-embed, iframe")) return "Embed";
-	if (tag === "img" || el.querySelector("img:not(.emoji):not(.svg-icon)")) return "Image";
+	if (el.querySelector("img:not(.emoji):not(.svg-icon)")) return "Image";
 	return "Element";
 }
 
@@ -914,9 +926,15 @@ export function collectReadableBlocks(contentEl: HTMLElement): HTMLElement[] {
 					const clone = child.cloneNode(true) as HTMLElement;
 					clone.querySelectorAll(HOVER_DIRECT_MEDIA_SELECTOR).forEach((m) => m.remove());
 					const remainingText = (clone.textContent || "").trim();
-					if (remainingText.length === 0 && isVisibleReadableBlock(directMedia)) {
-						pushUnique(directMedia);
-						continue;
+					if (remainingText.length === 0) {
+						const resolvedMedia = directMedia.classList.contains("image-embed")
+							? directMedia.querySelector<HTMLElement>("img:not(.emoji):not(.svg-icon)") ||
+								directMedia
+							: directMedia;
+						if (isVisibleReadableBlock(resolvedMedia)) {
+							pushUnique(resolvedMedia);
+							continue;
+						}
 					}
 				}
 				pushUnique(child);

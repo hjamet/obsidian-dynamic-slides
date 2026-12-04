@@ -674,7 +674,6 @@ body.is-dynamic-slides-active {
 	overflow: hidden;
 }
 
-.dynamic-slides-content:not(.is-full-document-slide) img,
 .dynamic-slides-content:not(.is-full-document-slide) iframe,
 .dynamic-slides-content:not(.is-full-document-slide) pre,
 .dynamic-slides-content:not(.is-full-document-slide) table,
@@ -687,12 +686,9 @@ body.is-dynamic-slides-active {
     display: none !important;
 }
 
-.dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) p:has(> img:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) p:has(> iframe:only-child),
-.dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) p:has(> .image-embed:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) p:has(> .pdf-embed:only-child),
-.dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .image-embed,
-.dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .media-embed,
+.dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .media-embed:not(.image-embed):not(:has(img)),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .pdf-embed,
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .block-language-mermaid,
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) [class*="block-language-"]:not(.callout),
@@ -708,20 +704,45 @@ body.is-dynamic-slides-active {
     min-height: 0 !important;
 }
 
-/* Full Document View (0. Full document in TOC): normal unfiltered note rendering with inline media, tables, diagrams & code */
-.dynamic-slides-content.is-full-document-slide img:not([class*="block-language-"] img) {
+/* Inline images stay visible on every slide (in addition to click-to-zoom & end-of-slide image zoom) */
+.dynamic-slides-content img:where(:not(.emoji):not(.svg-icon):not(.callout-icon img):not([class*="block-language-"] img)) {
     display: block !important;
     max-width: 100% !important;
-    max-height: 75vh !important;
+    max-height: calc((100vh - 120px) * 0.65) !important;
     height: auto !important;
-    margin: 1.25rem auto !important;
+    margin: 1rem auto !important;
     border-radius: 8px !important;
     object-fit: contain !important;
     cursor: zoom-in;
 }
 
-.dynamic-slides-content.is-full-document-slide .image-embed,
-.dynamic-slides-content.is-full-document-slide .media-embed {
+.dynamic-slides-content a > img:where(:not(.emoji):not(.svg-icon)) {
+    cursor: pointer;
+}
+
+.dynamic-slides-content .image-embed {
+    display: block !important;
+    width: fit-content !important;
+    max-width: 100% !important;
+    margin: 1rem auto !important;
+}
+
+.dynamic-slides-content .image-embed img:where(:not(.emoji):not(.svg-icon)) {
+    margin: 0 auto !important;
+}
+
+.dynamic-slides-content .image-embed + br,
+.dynamic-slides-content p > img:where(:not(.emoji):not(.svg-icon)) + br {
+    display: none;
+}
+
+/* Full Document View (0. Full document in TOC): normal unfiltered note rendering with inline media, tables, diagrams & code */
+.dynamic-slides-content.is-full-document-slide img:where(:not(.emoji):not(.svg-icon):not(.callout-icon img):not([class*="block-language-"] img)) {
+    max-height: 75vh !important;
+    margin: 1.25rem auto !important;
+}
+
+.dynamic-slides-content.is-full-document-slide .media-embed:not(.image-embed) {
     display: block !important;
     max-width: 100% !important;
     margin: 1.1rem 0 !important;
@@ -2212,6 +2233,16 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 .dynamic-slides-content .dv-block-del p,
 .dynamic-slides-content .dv-block-del li {
 	text-decoration: line-through;
+}
+
+.dynamic-slides-content ins.dv-ins img:where(:not(.emoji):not(.svg-icon)) {
+	box-shadow: 0 0 0 2px var(--sf-diff-ins-border);
+}
+
+.dynamic-slides-content .dv-block-del img:where(:not(.emoji):not(.svg-icon)),
+.dynamic-slides-content del.dv-del img:where(:not(.emoji):not(.svg-icon)) {
+	opacity: 0.65;
+	box-shadow: 0 0 0 2px var(--sf-diff-del-border);
 }
 
 .slideflow-deleted-sections {
@@ -3842,6 +3873,26 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	background-color: rgba(74, 222, 128, 0.12);
 }
 
+.dynamic-slides-content img.slideflow-hover-target-block {
+	background-color: transparent;
+	box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.35);
+}
+
+.theme-dark .dynamic-slides-content img.slideflow-hover-target-block {
+	background-color: transparent;
+	box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.42);
+}
+
+.dynamic-slides-content img.slideflow-active-comment-block {
+	background-color: transparent;
+	box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.72);
+}
+
+.theme-dark .dynamic-slides-content img.slideflow-active-comment-block {
+	background-color: transparent;
+	box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.75);
+}
+
 /* ==========================================================================
    SlideFlow v2.9.0 — Reading-Focus Block Frame (ArrowDown / ArrowUp) & Empty Heading Leaf
    ========================================================================== */
@@ -4651,6 +4702,7 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	display: block !important;
 	max-width: 100% !important;
 	height: auto !important;
+	cursor: default;
 }
 
 .dynamic-slides-content:not(.is-full-document-slide) .slideflow-details-body iframe,

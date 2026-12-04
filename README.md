@@ -1,6 +1,6 @@
 # Dynamic Section Slides for Obsidian
 
-[![Version](https://img.shields.io/badge/version-2.24.0-blue.svg)](manifest.json)
+[![Version](https://img.shields.io/badge/version-2.24.1-blue.svg)](manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-v0.15.0%2B-purple.svg)](https://obsidian.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -17,7 +17,7 @@
 
 ### 2. Intra-Slide Step Navigation ("Scroll-First, Zoom-Last")
 - **Smooth Content Scrolling**: If slide content exceeds the viewport height, pressing the advance key smoothly scrolls through the content using symmetrical sinusoidal easing (`easeInOutSine`) before proceeding.
-- **Sequential Media Zoom**: After text content has scrolled, the plugin automatically isolates and magnifies media elements (images, Mermaid diagrams, data tables, iframes, and code blocks) into a full-screen modal.
+- **Inline Images & Sequential Media Zoom**: Images stay visible inline inside every slide (with click-to-zoom and `Enter` on focused images), and after slide scrolling finishes, SlideFlow sequentially magnifies media elements (images, Mermaid diagrams, data tables, iframes, and code blocks) into a full-screen modal.
 - **Media-Only Slides**: Slides containing only media (e.g. diagrams or figures without body text) immediately expand to full-screen view.
 
 ### 3. Sub-Note Drilldown & Document Stack

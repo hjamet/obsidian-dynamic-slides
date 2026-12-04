@@ -1083,6 +1083,22 @@ export class PresentationModal extends Component {
 			}
 		}
 
+		const zoomableTarget = blockEl.matches(MEDIA_SELECTOR)
+			? blockEl
+			: blockEl.classList.contains("image-embed")
+				? blockEl.querySelector<HTMLElement>("img:not(.emoji):not(.svg-icon)")
+				: null;
+		if (zoomableTarget && !this.isLivePluginBlock(zoomableTarget)) {
+			const zoomableList = this.detectMediaElements();
+			const matchedIdx = zoomableList.findIndex(
+				(item) => item === zoomableTarget || item.contains(zoomableTarget)
+			);
+			if (matchedIdx !== -1) {
+				this.openMediaZoom(matchedIdx);
+				return true;
+			}
+		}
+
 		return false;
 	}
 
@@ -2705,6 +2721,7 @@ export class PresentationModal extends Component {
 	}
 
 	public openMediaZoom(index: number, animated: boolean = true) {
+		this.clearHoveredBlock();
 		this.restoreZoomedLiveElement(false);
 		const zoomableElements = this.detectMediaElements();
 		if (index < 0 || index >= zoomableElements.length) {
@@ -2787,6 +2804,27 @@ export class PresentationModal extends Component {
 				(targetMedia.classList.contains("dv-pre-del") ||
 					Boolean(targetMedia.closest(".dv-block-del")));
 			const clone = targetMedia.cloneNode(true) as HTMLElement;
+
+			// Strip transient slide hover/focus/comment classes so cloned media renders cleanly in zoom
+			const transientClasses = [
+				"slideflow-hover-target-block",
+				"slideflow-reading-focus-block",
+				"slideflow-active-comment-block",
+			];
+			clone.classList.remove(...transientClasses);
+			clone
+				.querySelectorAll(transientClasses.map((c) => `.${c}`).join(", "))
+				.forEach((el) => el.classList.remove(...transientClasses));
+
+			// Preserve Obsidian `.image-embed` filename/alt onto detached cloned <img> for zoom comment context
+			if (clone.tagName.toLowerCase() === "img" && !clone.getAttribute("alt")) {
+				const embedAlt =
+					targetMedia.closest(".image-embed")?.getAttribute("alt") ||
+					targetMedia.closest(".image-embed")?.getAttribute("src");
+				if (embedAlt) {
+					clone.setAttribute("alt", embedAlt);
+				}
+			}
 
 			// Strip Obsidian's copy-code-button (which contains an <svg> icon!) BEFORE classifying media type
 			clone.querySelectorAll(".copy-code-button").forEach((btn) => btn.remove());
