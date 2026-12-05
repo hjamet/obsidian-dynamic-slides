@@ -19,7 +19,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
-export const PDF_CONVERTER_VERSION = "2.22.0";
+export const PDF_CONVERTER_VERSION = "2.25.0";
 export const PDF_CONVERTER_FILENAME = "pdf_to_markdown.py";
 
 export const PDF_CONVERTER_SCRIPT = `#!/usr/bin/env python3
@@ -68,6 +68,7 @@ LIGATURE_MAP = str.maketrans({
     "\\u00ad": "",
 })
 
+BARE_INT_RE = re.compile(r"^\\d{1,5}$")
 TOC_DOT_LEADER_RE = re.compile(r"(?:\\.{4,}|(?:\\.\\s){4,})\\s*\\d+\\s*$")
 BARE_PAGE_NUM_RE = re.compile(
     r"^\\s*(?:[-–—]\\s*)?(?:(?:page|p\\.?)\\s*)?(?:\\d{1,4}(?:\\s*(?:/|of|sur)\\s*\\d{1,4})?|[ivxlcdm]{1,6})(?:\\s*[-–—])?\\s*$",
@@ -247,7 +248,7 @@ def rect_overlap_ratio(inner: Tuple[float, float, float, float], outer: Tuple[fl
     return inter / area
 
 
-def extract_page_visual_lines(page: Any, exclude_rects: Sequence[Tuple[float, float, float, float]]) -> List[Dict[str, Any]]:
+def extract_raw_page_lines(page: Any, exclude_rects: Sequence[Tuple[float, float, float, float]]) -> List[Dict[str, Any]]:
     raw = page.get_text("dict", flags=pymupdf.TEXTFLAGS_SEARCH)
     raw_lines: List[Dict[str, Any]] = []
     for blk in raw.get("blocks", []):
@@ -298,13 +299,15 @@ def extract_page_visual_lines(page: Any, exclude_rects: Sequence[Tuple[float, fl
                 "mono_ratio": mono_chars / max(1, total_chars),
                 "chars": total_chars,
             })
+    return raw_lines
 
+
+def merge_same_baseline_lines(raw_lines: List[Dict[str, Any]], page_w: float) -> List[Dict[str, Any]]:
     if not raw_lines:
         return []
 
     # Merge fragments sitting on the exact same visual baseline (unless separated by a huge column gap)
-    page_w = float(page.rect.width) or 612.0
-    raw_lines.sort(key=lambda r: (round(r["ymid"], 1), r["x0"]))
+    raw_lines = sorted(raw_lines, key=lambda r: (round(r["ymid"], 1), r["x0"]))
     merged: List[Dict[str, Any]] = []
     for ln in raw_lines:
         if merged:
@@ -334,6 +337,315 @@ def extract_page_visual_lines(page: Any, exclude_rects: Sequence[Tuple[float, fl
                 continue
         merged.append(ln)
     return merged
+
+
+def _compute_page_prose_columns(
+    raw_lines: Sequence[Dict[str, Any]],
+    p_w: float,
+    p_h: float,
+    body_size: float,
+) -> List[Tuple[float, float]]:
+    """Derives the horizontal bounds of the 1 or 2 body-text columns on a page directly from prose geometry."""
+    size_tol = max(2.0, body_size * 0.35)
+    prose = [
+        ln for ln in raw_lines
+        if ln["chars"] >= 15
+        and not BARE_INT_RE.match(ln["plain"])
+        and abs(ln["size"] - body_size) <= size_tol
+        and ln["y1"] > p_h * 0.08
+        and ln["y0"] < p_h * 0.92
+    ]
+    if len(prose) < 2:
+        return []
+
+    mid_x = p_w * 0.5
+    gutter_tol = p_w * 0.03
+    left_p = [ln for ln in prose if ln["x1"] <= mid_x + gutter_tol]
+    right_p = [ln for ln in prose if ln["x0"] >= mid_x - gutter_tol]
+
+    def robust_bounds(group: Sequence[Dict[str, Any]]) -> Tuple[float, float]:
+        xs0 = sorted(ln["x0"] for ln in group)
+        xs1 = sorted(ln["x1"] for ln in group)
+        lo = xs0[max(0, int(len(xs0) * 0.10))]
+        hi = xs1[min(len(xs1) - 1, int(len(xs1) * 0.90))]
+        return (lo, hi)
+
+    if len(left_p) >= 3 and len(right_p) >= 3 and (len(left_p) + len(right_p)) >= 0.55 * len(prose):
+        return [robust_bounds(left_p), robust_bounds(right_p)]
+    return [robust_bounds(prose)]
+
+
+def _is_outside_columns(x0: float, x1: float, columns: Sequence[Tuple[float, float]], margin_tol: float) -> bool:
+    if not columns:
+        return False
+    return all(x1 <= cx0 - margin_tol or x0 >= cx1 + margin_tol for cx0, cx1 in columns)
+
+
+def _extract_arithmetic_ruler_core(
+    strip: Sequence[Dict[str, Any]],
+    body_size: float,
+) -> Optional[Tuple[List[Dict[str, Any]], int, float]]:
+    """
+    Checks whether a vertically sorted X-strip of standalone margin integers forms a genuine
+    uniform-pitch arithmetic line-number ruler (step d* >= 1, constant vertical pitch dy/dv).
+    Returns (core_lines, step_d, pitch_r) or None.
+    """
+    n = len(strip)
+    if n < 4:
+        return None
+    strip_sz = statistics.median(ln["size"] for ln in strip)
+    if strip_sz > body_size * 1.15:
+        return None
+
+    vals = [int(ln["plain"]) for ln in strip]
+    ys = [ln["ymid"] for ln in strip]
+
+    pos_dvs: List[int] = []
+    pos_pairs: List[Tuple[int, int, float]] = []
+    for i in range(n - 1):
+        dv = vals[i + 1] - vals[i]
+        dy = ys[i + 1] - ys[i]
+        if dv > 0 and dy > 0.5:
+            pos_dvs.append(dv)
+            pos_pairs.append((i, dv, dy))
+    if len(pos_pairs) < 3:
+        return None
+
+    # Dominant positive integer step d* (1 for continuous, 5 for modulo-5 NeurIPS/ICLR, 2 for even, etc.)
+    step_counts = Counter(pos_dvs)
+    d_star, _ = step_counts.most_common(1)[0]
+    if d_star <= 0 or d_star > 20:
+        return None
+
+    primary_pitches = [dy / dv for _i, dv, dy in pos_pairs if dv == d_star]
+    all_pitches = [dy / dv for _i, dv, dy in pos_pairs if dv % d_star == 0 and dv <= 15 * d_star]
+    pitch_pool = primary_pitches if len(primary_pitches) >= 2 else all_pitches
+    if not pitch_pool:
+        return None
+    r_star = statistics.median(pitch_pool)
+    # Physical pitch bounds derived solely from document font sizes (no hardcoded pt constants)
+    if not (0.65 * strip_sz <= r_star <= max(body_size * 3.5, strip_sz * 6.0)):
+        return None
+
+    # Extract maximal connected component(s) of transitions obeying the ruler's step and pitch
+    consistent_edges: List[bool] = []
+    for i in range(n - 1):
+        dv = vals[i + 1] - vals[i]
+        dy = ys[i + 1] - ys[i]
+        if dv <= 0 or dy <= 0.5 or (dv % d_star != 0) or dv > 25 * d_star:
+            consistent_edges.append(False)
+            continue
+        pitch = dy / dv
+        tight_ok = abs(pitch - r_star) <= max(0.30 * r_star, 0.25 * strip_sz)
+        # Allow a single heading/equation vertical jump between two consecutive step-d* numbers
+        heading_gap_ok = (dv == d_star) and (0.45 * r_star <= dy <= 3.5 * r_star)
+        consistent_edges.append(tight_ok or heading_gap_ok)
+
+    # Collect indices belonging to consistent chains of length >= 4
+    kept_indices: List[int] = []
+    cur_chain: List[int] = [0]
+    for i, ok in enumerate(consistent_edges):
+        if ok:
+            cur_chain.append(i + 1)
+        else:
+            if len(cur_chain) >= 4:
+                kept_indices.extend(cur_chain)
+            cur_chain = [i + 1]
+    if len(cur_chain) >= 4:
+        kept_indices.extend(cur_chain)
+
+    if len(kept_indices) < 4:
+        return None
+
+    core = [strip[i] for i in kept_indices]
+    # Verify high pitch regularity across adjacent core transitions
+    core_pairs = len(core) - 1
+    tight_matches = 0
+    for a, b in zip(core, core[1:]):
+        dv = int(b["plain"]) - int(a["plain"])
+        dy = b["ymid"] - a["ymid"]
+        if dv == d_star and dy > 0 and abs((dy / dv) - r_star) <= max(0.28 * r_star, 0.25 * strip_sz):
+            tight_matches += 1
+    min_tight_ratio = 0.60 if len(core) >= 10 else 0.72
+    if tight_matches / max(1, core_pairs) < min_tight_ratio:
+        return None
+    return core, d_star, r_star
+
+
+def strip_margin_line_numbers(
+    page_raw_lines: List[List[Dict[str, Any]]],
+    page_dims: Sequence[Tuple[float, float]],
+    body_size: float,
+) -> List[List[Dict[str, Any]]]:
+    """
+    Data-driven, template-agnostic removal of margin/gutter line numbers (ACM/NeurIPS/ICLR/ACL/CVPR/
+    IEEE/LaTeX lineno/Word) BEFORE horizontal baseline merging.
+
+    Identifies vertical strips of standalone integers strictly outside body-text columns whose
+    values follow a positive arithmetic progression with uniform vertical pitch (dy/dv ≈ const),
+    with cross-page propagation for short trailing pages (1-3 lines).
+    """
+    n_pages = len(page_raw_lines)
+    if n_pages == 0:
+        return page_raw_lines
+
+    margin_tol = max(1.5, 0.20 * body_size)
+
+    # 1. Derive per-page prose column bounds (with same-parity fallback for figure-only pages)
+    page_cols: List[List[Tuple[float, float]]] = [
+        _compute_page_prose_columns(page_raw_lines[i], page_dims[i][0], page_dims[i][1], body_size)
+        for i in range(n_pages)
+    ]
+    for parity in (0, 1):
+        valid_p = [page_cols[i] for i in range(parity, n_pages, 2) if page_cols[i]]
+        if not valid_p:
+            valid_p = [c for c in page_cols if c]
+        if valid_p:
+            fallback = valid_p[len(valid_p) // 2]
+            for i in range(parity, n_pages, 2):
+                if not page_cols[i]:
+                    page_cols[i] = fallback
+
+    to_remove: List[set[int]] = [set() for _ in range(n_pages)]
+    confirmed_strips_by_page: List[List[Dict[str, Any]]] = [[] for _ in range(n_pages)]
+    short_candidates_by_page: List[List[List[Dict[str, Any]]]] = [[] for _ in range(n_pages)]
+
+    # 2. Per-page strip clustering & geometric/arithmetic validation
+    for p_idx in range(n_pages):
+        raw_lines = page_raw_lines[p_idx]
+        p_w, p_h = page_dims[p_idx]
+        cols = page_cols[p_idx]
+        if not raw_lines or not cols:
+            continue
+
+        cands = [
+            ln for ln in raw_lines
+            if BARE_INT_RE.match(ln["plain"])
+            and ln["size"] <= body_size * 1.15
+            and _is_outside_columns(ln["x0"], ln["x1"], cols, margin_tol)
+        ]
+        if not cands:
+            continue
+
+        # Cluster candidates into narrow vertical X-strips (handles left-, right-, or center-aligned digits)
+        cands.sort(key=lambda ln: (ln["x0"], ln["ymid"]))
+        strips: List[List[Dict[str, Any]]] = []
+        for ln in cands:
+            placed = False
+            for st in strips:
+                st_sz = statistics.median(x["size"] for x in st)
+                if abs(ln["size"] - st_sz) > max(0.8, 0.15 * min(ln["size"], st_sz)):
+                    continue
+                st_x0 = min(x["x0"] for x in st)
+                st_x1 = max(x["x1"] for x in st)
+                overlap = min(ln["x1"], st_x1) - max(ln["x0"], st_x0)
+                if overlap >= -0.35 * min(ln["size"], st_sz):
+                    new_w = max(st_x1, ln["x1"]) - min(st_x0, ln["x0"])
+                    if new_w <= max(6.0 * st_sz, p_w * 0.08):
+                        st.append(ln)
+                        placed = True
+                        break
+            if not placed:
+                strips.append([ln])
+
+        for st in strips:
+            st.sort(key=lambda ln: ln["ymid"])
+            if len(st) < 4:
+                short_candidates_by_page[p_idx].append(st)
+                continue
+
+            core_res = _extract_arithmetic_ruler_core(st, body_size)
+            if not core_res:
+                continue
+            core, d_star, r_star = core_res
+            core_ids = {id(ln) for ln in core}
+            sx0 = min(ln["x0"] for ln in core)
+            sx1 = max(ln["x1"] for ln in core)
+            sy0 = min(ln["y0"] for ln in core)
+            sy1 = max(ln["y1"] for ln in core)
+            st_sz = statistics.median(ln["size"] for ln in core)
+
+            # Guard 1: Verify no non-integer column header sits directly above core[0] (protects borderless tables)
+            has_table_header = False
+            for ln in raw_lines:
+                if id(ln) in core_ids or BARE_INT_RE.match(ln["plain"]):
+                    continue
+                if ln["y1"] <= p_h * 0.10:
+                    continue
+                vgap_above = sy0 - ln["y1"]
+                if 0.0 <= vgap_above <= 2.5 * r_star and ln["size"] <= body_size * 1.15:
+                    if ln["x0"] <= sx1 + 0.5 * st_sz and ln["x1"] >= sx0 - 0.5 * st_sz and ln["chars"] <= 18:
+                        has_table_header = True
+                        break
+            if has_table_header:
+                continue
+
+            # Guard 2: Body-scale lines in [sy0, sy1] must not horizontally cross the line-number gutter
+            band_body = [
+                ln for ln in raw_lines
+                if id(ln) not in core_ids
+                and ln["chars"] >= 15
+                and ln["size"] >= body_size * 0.65
+                and ln["y1"] >= sy0 - r_star
+                and ln["y0"] <= sy1 + r_star
+            ]
+            crossing = [
+                ln for ln in band_body
+                if ln["x0"] < sx1 + 1.0 and ln["x1"] > sx0 - 1.0
+            ]
+            if len(crossing) > max(1, int(0.10 * len(band_body))):
+                continue
+
+            to_remove[p_idx].update(core_ids)
+            confirmed_strips_by_page[p_idx].append({
+                "sx0": sx0,
+                "sx1": sx1,
+                "size": st_sz,
+                "step": d_star,
+                "pitch": r_star,
+                "first_v": int(core[0]["plain"]),
+                "last_v": int(core[-1]["plain"]),
+            })
+
+    # 3. Cross-page propagation for short trailing pages (1-3 line numbers matching established document rulers)
+    confirmed_pages = [i for i in range(n_pages) if confirmed_strips_by_page[i]]
+    if len(confirmed_pages) >= 2:
+        all_confirmed = [s for p_s in confirmed_strips_by_page for s in p_s]
+        for p_idx in range(n_pages):
+            if confirmed_strips_by_page[p_idx] or not short_candidates_by_page[p_idx]:
+                continue
+            prev_lasts = [s["last_v"] for s in confirmed_strips_by_page[p_idx - 1]] if p_idx > 0 else []
+            for st in short_candidates_by_page[p_idx]:
+                st_x0 = min(ln["x0"] for ln in st)
+                st_x1 = max(ln["x1"] for ln in st)
+                st_sz = statistics.median(ln["size"] for ln in st)
+                vals = [int(ln["plain"]) for ln in st]
+                ys = [ln["ymid"] for ln in st]
+                for ref in all_confirmed:
+                    if abs(st_sz - ref["size"]) > max(0.8, 0.15 * ref["size"]):
+                        continue
+                    if st_x1 < ref["sx0"] - ref["size"] or st_x0 > ref["sx1"] + ref["size"]:
+                        continue
+                    d_ref = ref["step"]
+                    r_ref = ref["pitch"]
+                    # Values must strictly increase by d_ref and match vertical pitch if >= 2 items
+                    pairs_ok = all(
+                        (vals[j + 1] - vals[j] == d_ref)
+                        and (0.55 * r_ref <= (ys[j + 1] - ys[j]) / d_ref <= 1.65 * r_ref)
+                        for j in range(len(vals) - 1)
+                    )
+                    if not pairs_ok:
+                        continue
+                    continues_prev = any(vals[0] == lv + d_ref for lv in prev_lasts)
+                    restarts_clean = vals[0] in (0, 1, d_ref) and len(vals) >= 2
+                    if continues_prev or restarts_clean:
+                        to_remove[p_idx].update(id(ln) for ln in st)
+                        break
+
+    return [
+        [ln for ln in page_raw_lines[i] if id(ln) not in to_remove[i]]
+        for i in range(n_pages)
+    ]
 
 
 def order_page_items_by_columns(items: List[Dict[str, Any]], page_width: float) -> Tuple[List[Dict[str, Any]], bool]:
@@ -493,19 +805,18 @@ def convert_pdf_to_markdown(pdf_path: Path, assets_dir: Path) -> Dict[str, Any]:
 
         # Pass 1: Extract tables, figure metadata, and raw visual lines per page
         page_tables: List[List[Dict[str, Any]]] = []
-        page_lines: List[List[Dict[str, Any]]] = []
+        page_raw_lines: List[List[Dict[str, Any]]] = []
+        page_dims: List[Tuple[float, float]] = []
         page_images: List[List[Dict[str, Any]]] = []
         xref_page_counts: Counter[int] = Counter()
-        size_char_counts: Counter[float] = Counter()
-        top_band_keys: Counter[str] = Counter()
-        bot_band_keys: Counter[str] = Counter()
-        total_doc_chars = 0
+        prelim_size_chars: Counter[float] = Counter()
 
         for p_idx in range(page_count):
             page = doc[p_idx]
             p_rect = page.rect
             p_h = float(p_rect.height) or 792.0
             p_w = float(p_rect.width) or 612.0
+            page_dims.append((p_w, p_h))
 
             # Tables
             tables_here: List[Dict[str, Any]] = []
@@ -531,25 +842,12 @@ def convert_pdf_to_markdown(pdf_path: Path, assets_dir: Path) -> Dict[str, Any]:
                 pass
             page_tables.append(tables_here)
 
-            # Visual lines outside tables
-            lines_here = extract_page_visual_lines(page, table_rects)
-            page_lines.append(lines_here)
-
-            seen_top: set[str] = set()
-            seen_bot: set[str] = set()
-            for ln in lines_here:
-                size_char_counts[ln["size"]] += ln["chars"]
-                total_doc_chars += ln["chars"]
-                if ln["y1"] <= p_h * 0.12:
-                    k = norm_header_footer_key(ln["plain"])
-                    if k and k not in seen_top:
-                        seen_top.add(k)
-                        top_band_keys[k] += 1
-                elif ln["y0"] >= p_h * 0.88:
-                    k = norm_header_footer_key(ln["plain"])
-                    if k and k not in seen_bot:
-                        seen_bot.add(k)
-                        bot_band_keys[k] += 1
+            # Raw visual lines outside tables (BEFORE baseline merging so margin line numbers stay isolated)
+            raw_here = extract_raw_page_lines(page, table_rects)
+            page_raw_lines.append(raw_here)
+            for ln in raw_here:
+                if not BARE_INT_RE.match(ln["plain"]):
+                    prelim_size_chars[ln["size"]] += ln["chars"]
 
             # Embedded raster images on page
             imgs_here: List[Dict[str, Any]] = []
@@ -581,6 +879,37 @@ def convert_pdf_to_markdown(pdf_path: Path, assets_dir: Path) -> Dict[str, Any]:
             except Exception:
                 pass
             page_images.append(imgs_here)
+
+        # Strip margin/gutter line-number rulers before horizontal baseline merging
+        prelim_body_size = prelim_size_chars.most_common(1)[0][0] if prelim_size_chars else 10.0
+        cleaned_raw_pages = strip_margin_line_numbers(page_raw_lines, page_dims, prelim_body_size)
+
+        page_lines: List[List[Dict[str, Any]]] = []
+        size_char_counts: Counter[float] = Counter()
+        top_band_keys: Counter[str] = Counter()
+        bot_band_keys: Counter[str] = Counter()
+        total_doc_chars = 0
+
+        for p_idx in range(page_count):
+            p_w, p_h = page_dims[p_idx]
+            lines_here = merge_same_baseline_lines(cleaned_raw_pages[p_idx], p_w)
+            page_lines.append(lines_here)
+
+            seen_top: set[str] = set()
+            seen_bot: set[str] = set()
+            for ln in lines_here:
+                size_char_counts[ln["size"]] += ln["chars"]
+                total_doc_chars += ln["chars"]
+                if ln["y1"] <= p_h * 0.12:
+                    k = norm_header_footer_key(ln["plain"])
+                    if k and k not in seen_top:
+                        seen_top.add(k)
+                        top_band_keys[k] += 1
+                elif ln["y0"] >= p_h * 0.88:
+                    k = norm_header_footer_key(ln["plain"])
+                    if k and k not in seen_bot:
+                        seen_bot.add(k)
+                        bot_band_keys[k] += 1
 
         # Handle pure scanned/image-only PDFs cleanly
         if total_doc_chars < max(120, page_count * 25):
