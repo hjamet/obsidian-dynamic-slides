@@ -1,6 +1,6 @@
 # Dynamic Section Slides for Obsidian
 
-[![Version](https://img.shields.io/badge/version-2.24.1-blue.svg)](manifest.json)
+[![Version](https://img.shields.io/badge/version-2.26.0-blue.svg)](manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-v0.15.0%2B-purple.svg)](https://obsidian.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

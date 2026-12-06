@@ -575,6 +575,7 @@ export class PdfSlideCache {
 			const indexed = this.getIndexedEntry(normPath);
 			if (
 				indexed &&
+				indexed.converterVersion === PDF_CONVERTER_VERSION &&
 				indexed.lastReadSha256 !== conv.sha256 &&
 				indexed.lastReadMarkdown.trim() !== conv.markdown.trim()
 			) {

@@ -1,4 +1,4 @@
-import { App, Component, MarkdownRenderer } from "obsidian";
+import { App, Component, MarkdownRenderer, TFile } from "obsidian";
 import * as fs from "fs";
 import * as path from "path";
 import { SectionNode } from "./parser";
@@ -2562,7 +2562,14 @@ export class PresentationModal extends Component {
 	}
 
 	/**
-	 * Opens a vault PDF inside the fullscreen zoom overlay using Obsidian's live native PDF.js viewer.
+	 * Opens a vault PDF inside the fullscreen zoom overlay using Obsidian's live interactive
+	 * PDF.js embed (`displayMode: false` + `setHeight("auto")`, matching Obsidian Canvas).
+	 *
+	 * Note: `MarkdownRenderer.render` hardcodes `displayMode: true`, which forces Obsidian's
+	 * PDF viewer into single-page static snapshot mode (`_scrollMode = 3`) and breaks vertical
+	 * scrolling. Mounting the PDF embed creator directly via `app.embedRegistry` with
+	 * `displayMode: false` preserves native Obsidian theming, toolbar, page tracking, and
+	 * full multi-page vertical scrolling.
 	 */
 	public async openVaultPdfZoom(
 		pdfVaultPath: string,
@@ -2660,13 +2667,76 @@ export class PresentationModal extends Component {
 		this.addChild(comp);
 		this.zoomSlideComponent = comp;
 
-		await MarkdownRenderer.render(
-			this.appRef,
-			`![[${fullRef}]]`,
-			body,
-			sourcePath || this.currentSourcePath,
-			comp
-		);
+		const resolvedSourcePath = sourcePath || this.currentSourcePath;
+		const resolvedFile =
+			this.appRef.metadataCache.getFirstLinkpathDest(pdfVaultPath, resolvedSourcePath) ??
+			(() => {
+				const abs = this.appRef.vault.getAbstractFileByPath(pdfVaultPath);
+				return abs instanceof TFile ? abs : null;
+			})();
+		const embedCreator = resolvedFile
+			? (this.appRef as any).embedRegistry?.getEmbedCreator?.(resolvedFile)
+			: null;
+
+		if (resolvedFile && typeof embedCreator === "function") {
+			const embedHost = body.createDiv({
+				cls: "internal-embed is-loaded",
+				attr: { src: fullRef },
+			});
+			const embedChild = embedCreator(
+				{
+					app: this.appRef,
+					linktext: fullRef,
+					sourcePath: resolvedSourcePath,
+					containerEl: embedHost,
+					displayMode: false,
+					showInline: false,
+					depth: 1,
+				},
+				resolvedFile,
+				cleanSubpath
+			);
+			comp.addChild(embedChild);
+			if (typeof embedChild.load === "function") {
+				embedChild.load();
+			}
+			// Register viewer height/scroll unlock BEFORE loadFile() queues its viewer.then() callback
+			// so `pv.height = "auto"` is already in place before PDF.js runs `getInitialViewOverrides`.
+			if (embedChild.viewer && typeof embedChild.viewer.then === "function") {
+				embedChild.viewer.then((pdfChild: any) => {
+					const pv = pdfChild?.pdfViewer;
+					const unlockAutoHeightAndVerticalScroll = () => {
+						if (!embedHost.isConnected) return;
+						if (pv && typeof pv.setHeight === "function") {
+							pv.setHeight("auto");
+						}
+						if (pv?.pdfViewer && pv.pdfViewer._scrollMode === 3) {
+							pv.pdfViewer.scrollMode = 0;
+						}
+						embedHost.style.removeProperty("height");
+					};
+					unlockAutoHeightAndVerticalScroll();
+					if (pv?.eventBus && typeof pv.eventBus._on === "function") {
+						pv.eventBus._on("pagesinit", unlockAutoHeightAndVerticalScroll);
+						pv.eventBus._on("documentloaded", unlockAutoHeightAndVerticalScroll);
+					}
+					if (pv?.eventBus && typeof pv.eventBus.dispatch === "function") {
+						pv.eventBus.dispatch("resize", { source: pdfChild });
+					}
+				});
+			}
+			if (typeof embedChild.loadFile === "function") {
+				void embedChild.loadFile();
+			}
+		} else {
+			await MarkdownRenderer.render(
+				this.appRef,
+				`![[${fullRef}]]`,
+				body,
+				resolvedSourcePath,
+				comp
+			);
+		}
 		this.schedulePdfViewerHydration(body);
 		this.onMediaZoomOpenedCallback?.();
 	}
@@ -3447,7 +3517,12 @@ export class PresentationModal extends Component {
 		this.contentEl.toggleClass("is-full-document-slide", isFullDocument);
 
 		const mediaElements = this.detectMediaElements();
-		const isOnlyZoomable = !isFullDocument && this.checkOnlyZoomableContent() && mediaElements.length > 0;
+		// Tables stay strictly hidden outside zoom (only images stay inline, and non-table media-only slides expand inline).
+		const hasVisibleInlineOnlyZoomable = mediaElements.some(
+			(el) => el.tagName.toLowerCase() !== "table" && !el.matches("table")
+		);
+		const isOnlyZoomable =
+			!isFullDocument && this.checkOnlyZoomableContent() && hasVisibleInlineOnlyZoomable;
 		if (isOnlyZoomable) {
 			this.contentEl.addClass("is-only-zoomable-slide");
 		} else {
@@ -3536,7 +3611,11 @@ export class PresentationModal extends Component {
 		this.contentEl.toggleClass("is-full-document-slide", isFullDocument);
 
 		const mediaElements = this.detectMediaElements();
-		const isOnlyZoomable = !isFullDocument && this.checkOnlyZoomableContent() && mediaElements.length > 0;
+		const hasVisibleInlineOnlyZoomable = mediaElements.some(
+			(el) => el.tagName.toLowerCase() !== "table" && !el.matches("table")
+		);
+		const isOnlyZoomable =
+			!isFullDocument && this.checkOnlyZoomableContent() && hasVisibleInlineOnlyZoomable;
 		this.contentEl.toggleClass("is-only-zoomable-slide", isOnlyZoomable);
 
 		if (this.contentEl) {

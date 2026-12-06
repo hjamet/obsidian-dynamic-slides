@@ -694,6 +694,8 @@ body.is-dynamic-slides-active {
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) [class*="block-language-"]:not(.callout),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .dv-block-ins:has(> pre:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .dv-block-del:has(> pre:only-child),
+.dynamic-slides-content:not(.is-full-document-slide) .dv-block-ins:has(> table:only-child),
+.dynamic-slides-content:not(.is-full-document-slide) .dv-block-del:has(> table:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .dv-block-ins:has(> [class*="block-language-"]:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) .dv-block-del:has(> [class*="block-language-"]:only-child),
 .dynamic-slides-content:not(.is-only-zoomable-slide):not(.is-full-document-slide) p:empty {
@@ -992,7 +994,6 @@ body.is-dynamic-slides-active {
 .dynamic-slides-content.is-only-zoomable-slide img,
 .dynamic-slides-content.is-only-zoomable-slide iframe,
 .dynamic-slides-content.is-only-zoomable-slide pre,
-.dynamic-slides-content.is-only-zoomable-slide table,
 .dynamic-slides-content.is-only-zoomable-slide .mermaid,
 .dynamic-slides-content.is-only-zoomable-slide svg.mermaid,
 .dynamic-slides-content.is-only-zoomable-slide .pdf-embed,
@@ -1071,13 +1072,7 @@ body.is-dynamic-slides-active {
     object-fit: contain !important;
 }
 
-.dynamic-slides-content.is-only-zoomable-slide table {
-    display: table !important;
-    width: 100% !important;
-    max-width: 100% !important;
-    table-layout: auto !important;
-    word-break: break-word !important;
-}
+/* Tables remain strictly hidden outside zoom (never shown inline on slides). */
 
 .dynamic-slides-content.is-only-zoomable-slide pre {
     width: 100% !important;
