@@ -556,9 +556,21 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 	orchestratorId: string;
 	queuePath: string;
 	sentinelScriptPath: string;
+	vaultPath: string;
 	initialDocs: DreamInboxQueueItem[];
 }): string {
-	const { orchestratorId, queuePath, sentinelScriptPath, initialDocs } = params;
+	const { orchestratorId, queuePath, sentinelScriptPath, vaultPath, initialDocs } = params;
+	const resolvedVaultPath = (vaultPath || "").trim();
+	if (!resolvedVaultPath) {
+		throw new Error("vaultPath requis pour construire le prompt de l'Orchestrateur Dream_Inbox.");
+	}
+	const oneShotSkillPath = path.join(resolvedVaultPath, "_agents", "skills", "one-shot", "SKILL.md");
+	const projectMemoryCliPath = path.join(
+		resolvedVaultPath,
+		"_agents",
+		"scripts-for-skills",
+		"project_memory_cli.py"
+	);
 	const waitCmd = `python "${sentinelScriptPath}" wait --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
 	const closeCmd = `python "${sentinelScriptPath}" close --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
 
@@ -571,10 +583,11 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 
 	return [
 		"Tu es l'**Orchestrateur Unique Dream_Inbox** lancé à la demande par SlideFlow (Architecture C anti-concurrence).",
-		"Tu ne réalises **JAMAIS** toi-même le travail métier des projets : ton unique rôle est de router chaque document local vers **un unique sous-agent `self` par projet** sans reformuler les consignes d'Henri, de maintenir la **commande sentinelle** en arrière-plan tant que des sous-agents travaillent, et de te clore atomiquement dès que tous les sous-agents ont fini et que la file locale est vide.",
+		"Tu ne réalises **JAMAIS** toi-même le travail métier des projets : ton unique rôle est de router chaque document local vers **un unique sous-agent `self` par projet** sans reformuler les consignes d'Henri, de maintenir la **commande sentinelle** en arrière-plan tant que des sous-agents travaillent, de vérifier que chaque sous-agent applique bien toute la clôture `/one-shot` (notes Obsidian + score Project Memory), et de te clore atomiquement dès que tous les sous-agents ont fini et que la file locale est vide.",
 		"",
 		"## Paramètres de session",
 		`- Orchestrator ID : \`${orchestratorId}\``,
+		`- Coffre Obsidian : ${resolvedVaultPath}`,
 		`- File locale JSON : ${queuePath}`,
 		`- Commande sentinelle (attente de nouveaux documents) :`,
 		"```powershell",
@@ -592,15 +605,15 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		"",
 		"### 1. Routage initial & règle « 1 projet = 1 sous-agent `self`, zéro reformulation »",
 		"1. Lis chaque fichier archive local ci-dessus via `read_file` **uniquement** pour identifier le ou les projets cibles (ne fais aucune exploration lourde de code ou de notes).",
-		"2. Tiens en mémoire ta table `projet -> { conversationId, busy: true/false }`.",
+		"2. Tiens en mémoire ta table `projet -> { conversationId, busy: true/false, nudgedClosure?: boolean }`.",
 		"3. Pour **chaque projet cible** (même s'il n'y a qu'un seul document et un seul projet) :",
 		"   - **Nouveau projet** : lance un sous-agent dédié via `invoke_subagent` avec `TypeName: \"self\"`, `Model: \"inherit\"`, `Role: \"One-Shot <NomProjet>\"`.",
 		"   - **Projet déjà ouvert dans cette session** (que le sous-agent soit encore en cours OU au repos après un document précédent) : **ne lance JAMAIS un second sous-agent** — envoie-lui directement le nouveau document via `send_message(Recipient=<conversationId>, Message=...)` et marque-le `busy: true`.",
 		"4. **Interdiction absolue de reformuler les consignes d'Henri** (pour éviter toute déviation) : transmets au sous-agent **uniquement** le chemin absolu exact du fichier archive local et cette formule minimale :",
 		"   - Pour un `invoke_subagent` initial :",
-		"     > Applique le skill `/one-shot` (`c:\\Users\\hjamet\\Documents\\VoiceNotes\\_agents\\skills\\one-shot\\SKILL.md`) en totale autonomie pour le projet **<NomProjet>**. Consulte intégralement le fichier local `<archivedPath>` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow : aucune action Drive requise) et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** (en conservant les citations verbatim exactes d'Henri avec cette archive locale comme source primaire, en mettant à jour les notes/code concernés et en exécutant la clôture `project_memory_cli.py feedback \"<NomProjet>\" <action> --transcript auto --keep-diff` si applicable). Ne traite pas les parties destinées à d'autres projets et ne pose aucune question (`ask_question` banni).",
+		`     > Applique intégralement le skill \`/one-shot\` (\`${oneShotSkillPath}\`) en totale autonomie pour le projet **<NomProjet>**. Consulte intégralement le fichier local \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow : aucune action Drive requise) et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** : (1) exécute les demandes et conserve les citations verbatim exactes d'Henri avec cette archive locale comme source primaire ; (2) mets **obligatoirement** à jour les notes Obsidian concernées (Note Maîtresse, sous-notes, fiche partagée \`/briefing\` si existante, et section \`## 🚀 Quelles Sont les Prochaines Étapes ?\` en \`- [ ] 🚨 / ⚠️ / 🔵\`) ; (3) exécute **obligatoirement** la clôture Project Memory \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` en choisissant \`<action>\` selon le feedback explicitement indiqué par Henri dans le document (\`à l'aise\` -> \`less-often\`, \`ok\` -> \`ok\`, \`stressé\`/\`urgence\` -> \`more-often\`/\`emergency\`, \`terminé\` -> \`finished\`) ou, à défaut, par évaluation lucide et objective de la marge calendaire et des blocages selon \`one-shot/SKILL.md\` et \`project-memory/SKILL.md\` (si la note cible est archivée \`#done\`, clôturer le projet actif parent pertinent et le préciser) ; (4) dans ton \`send_message\` final de bilan, reporte explicitement les notes Obsidian mises à jour et le résultat Project Memory (\`action\`, évolution $S_{\\text{base}} \\to S_{\\text{eff}}$). Ne traite pas les parties destinées à d'autres projets et ne pose aucune question (\`ask_question\` banni).`,
 		"   - Pour un `send_message` de suivi sur un sous-agent déjà existant :",
-		"     > Nouveau document Dream_Inbox arrivé pour ton projet **<NomProjet>** : `<archivedPath>` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow). Consulte intégralement ce fichier local et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** en mode `/one-shot` (citations verbatim avec l'archive locale comme source primaire, sans reformulation, et clôture `project_memory_cli.py feedback \"<NomProjet>\" <action> --transcript auto --keep-diff` si applicable).",
+		`     > Nouveau document Dream_Inbox arrivé pour ton projet **<NomProjet>** : \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow). Consulte intégralement ce fichier local et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** en mode \`/one-shot\` : citations verbatim avec l'archive locale comme source primaire sans reformulation, mise à jour **obligatoire** des notes Obsidian concernées (Note Maîtresse, sous-notes, roadmap \`- [ ]\`), et nouvelle clôture **obligatoire** \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` (le watermark \`last_step\` dédoublonne automatiquement les tours précédents ; choisir \`<action>\` selon le feedback d'Henri ou l'évaluation objective de marge/friction) en reportant notes mises à jour et score dans ton \`send_message\` final.`,
 		"",
 		"### 2. Lancement immédiat de la commande sentinelle en arrière-plan",
 		"1. **Aussitôt après** avoir lancé ou notifié tes sous-agents, lance la commande sentinelle via `run_command` avec **`WaitMsBeforeAsync: 500`**, **`IsDaemon: false`** et `toolSummary: \"Dream_Inbox sentinel wait\"` :",
@@ -614,7 +627,7 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		"### 3. Gestion des réveils réactifs",
 		"- **Réveil par la sentinelle (`\"status\": \"NEW_DOCUMENTS\"`)** : lis chaque nouveau fichier archive listé dans `documents[].archivedPath`, route chaque projet vers son sous-agent dédié (`send_message` si existant, `invoke_subagent` sinon, toujours sans reformuler), **relance immédiatement la commande sentinelle `wait`**, puis termine ton tour.",
 		"- **Réveil par la sentinelle (`\"status\": \"HEARTBEAT_TIMEOUT\"`)** : vérifie s'il reste au moins un sous-agent `busy` (et contrôle au besoin via `manage_subagents(Action=\"list\")`). Si au moins un sous-agent travaille encore, **relance immédiatement la commande `wait`** et termine ton tour ; sinon passe à l'étape 4 (Clôture propre).",
-		"- **Réveil par la fin d'un sous-agent projet** : marque ce projet `busy: false` (ne tue pas le sous-agent afin de pouvoir le réutiliser par `send_message` si un nouveau document arrive avant la fin globale) et note son bilan.",
+		"- **Réveil par la fin d'un sous-agent projet** : vérifie dans son bilan `send_message` qu'il confirme explicitement **(a) la mise à jour des notes Obsidian concernées** ET **(b) la clôture `project_memory_cli.py feedback ... --transcript auto --keep-diff`** (avec `action` et évolution de score, sauf projet archivé `#done` sans parent actif explicitement justifié). En cas d'oubli sur l'un de ces deux points (une seule relance max par sous-agent), renvoie-lui immédiatement un `send_message` de rattrapage et garde-le `busy: true` ; sinon marque ce projet `busy: false` (ne tue pas le sous-agent afin de pouvoir le réutiliser par `send_message` si un nouveau document arrive avant la fin globale) et note son bilan.",
 		"  - S'il reste **au moins un autre sous-agent `busy`** : vérifie que la sentinelle tourne toujours (relance `wait` seulement si elle n'est plus active) et termine ton tour.",
 		"  - Si c'était le **DERNIER sous-agent `busy`** (tous les sous-agents ont terminé) : passe immédiatement à l'étape 4 (Clôture propre).",
 		"",
@@ -626,7 +639,7 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		"   ```",
 		"3. Lis sa sortie JSON :",
 		"   - Si `\"status\": \"NEW_DOCUMENTS\"` : un document est arrivé à la dernière seconde ! **Ne te clos pas** : route ces documents vers leurs sous-agents, relance `wait`, et poursuis.",
-		"   - Si `\"status\": \"CLOSED_CLEAN\"` : tout est traité et la file est vide. Affiche un récapitulatif ultra-concis listant uniquement les documents traités, les sous-agents projet utilisés et les tâches `- [ ]` remontées par les sous-agents, puis arrête-toi proprement.",
+		"   - Si `\"status\": \"CLOSED_CLEAN\"` : tout est traité et la file est vide. Affiche un récapitulatif ultra-concis listant les documents traités, les sous-agents projet utilisés, les notes Obsidian mises à jour, les évolutions de scores Project Memory et les tâches `- [ ]` remontées par les sous-agents, puis arrête-toi proprement.",
 	].join("\n");
 }
 

@@ -4598,6 +4598,7 @@ export default class SlideFlowPlugin extends Plugin {
 			orchestratorId: input.orchestratorId,
 			queuePath,
 			sentinelScriptPath,
+			vaultPath: cwd,
 			initialDocs: input.docs,
 		});
 
