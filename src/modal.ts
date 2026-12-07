@@ -1777,6 +1777,11 @@ export class PresentationModal extends Component {
 		return filtered;
 	}
 
+	private isHiddenOutsideZoom(el: HTMLElement): boolean {
+		const tag = el.tagName.toLowerCase();
+		return tag === "table" || tag === "pre" || el.matches("table, pre");
+	}
+
 	public checkOnlyZoomableContent(): boolean {
 		if (!this.contentEl) return false;
 		const clone = this.contentEl.cloneNode(true) as HTMLElement;
@@ -3559,9 +3564,10 @@ export class PresentationModal extends Component {
 		this.contentEl.toggleClass("is-full-document-slide", isFullDocument);
 
 		const mediaElements = this.detectMediaElements();
-		// Tables stay strictly hidden outside zoom (only images stay inline, and non-table media-only slides expand inline).
+		// Tables and code blocks (<pre>) stay strictly hidden outside zoom (only images stay inline on mixed slides,
+		// and media-only slides expand inline only for non-table / non-code media).
 		const hasVisibleInlineOnlyZoomable = mediaElements.some(
-			(el) => el.tagName.toLowerCase() !== "table" && !el.matches("table")
+			(el) => !this.isHiddenOutsideZoom(el)
 		);
 		const isOnlyZoomable =
 			!isFullDocument && this.checkOnlyZoomableContent() && hasVisibleInlineOnlyZoomable;
@@ -3654,7 +3660,7 @@ export class PresentationModal extends Component {
 
 		const mediaElements = this.detectMediaElements();
 		const hasVisibleInlineOnlyZoomable = mediaElements.some(
-			(el) => el.tagName.toLowerCase() !== "table" && !el.matches("table")
+			(el) => !this.isHiddenOutsideZoom(el)
 		);
 		const isOnlyZoomable =
 			!isFullDocument && this.checkOnlyZoomableContent() && hasVisibleInlineOnlyZoomable;
