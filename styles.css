@@ -2263,7 +2263,7 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	opacity: 0.35;
 }
 
-.dynamic-slides-content ins.dv-ins img:where(:not(.emoji):not(.svg-icon)) {
+.dynamic-slides-content ins.dv-ins:not(.slideflow-diff-unit-read) img:where(:not(.emoji):not(.svg-icon)) {
 	box-shadow: 0 0 0 2px var(--sf-diff-ins-border);
 }
 

@@ -1996,71 +1996,87 @@ export default class SlideFlowPlugin extends Plugin {
 		if (!contentEl || !contentEl.contains(focusedBlockEl)) return;
 
 		const slideDiff = ctx.slideDiffs.get(node.id);
+		const wasLogicallyClean = this.isSlideDiffLogicallyClean(slideDiff);
+		const newlyValidated: string[] = [];
 
-		// 1. Visually soften any already-consulted diff units on the block we just stepped away from
+		const recordUnitIds = (unitIds: string[]) => {
+			if (!slideDiff || unitIds.length === 0) return;
+			if (!slideDiff.sessionValidatedUnitIds) {
+				slideDiff.sessionValidatedUnitIds = new Set<string>();
+			}
+			for (const uid of unitIds) {
+				if (!slideDiff.sessionValidatedUnitIds.has(uid)) {
+					slideDiff.sessionValidatedUnitIds.add(uid);
+					newlyValidated.push(uid);
+				}
+			}
+		};
+
+		// 1. Visually soften all diff units on the block we just stepped away from
 		//    (or on the focused block itself if pressing ArrowDown/ArrowUp again at slide boundary).
+		//    Runs unconditionally while `slideDiff.hasChanges` is true — including after commenting
+		//    (`validatedByComment = true`) or after focus restoration — so stepping onward with
+		//    ArrowDown / ArrowUp never leaves a consulted diff block visually unread.
 		if (previousBlockEl && contentEl.contains(previousBlockEl)) {
-			if (slideDiff?.sessionValidatedUnitIds && slideDiff.sessionValidatedUnitIds.size > 0) {
-				const prevUnits = this.extractDiffUnitIdsFromBlock(previousBlockEl, contentEl).filter(
-					(id) => slideDiff.sessionValidatedUnitIds!.has(id)
-				);
+			if (slideDiff && slideDiff.hasChanges) {
+				const prevUnits = this.extractDiffUnitIdsFromBlock(previousBlockEl, contentEl);
 				if (prevUnits.length > 0) {
+					recordUnitIds(prevUnits);
 					this.activeModal.markDiffUnitsVisualRead(prevUnits);
 				}
 			}
 			const prevInlineDelId = previousBlockEl.getAttribute("data-inline-del-id");
-			if (prevInlineDelId && this.sessionValidatedInlineDelIds.has(prevInlineDelId)) {
+			if (
+				prevInlineDelId &&
+				(this.sessionValidatedInlineDelIds.has(prevInlineDelId) || slideDiff?.validatedByComment)
+			) {
 				this.activeModal.markChildHeadingVisualRead("data-inline-del-id", prevInlineDelId);
 			}
 			const prevChildNodeId = previousBlockEl.getAttribute("data-node-id");
-			if (prevChildNodeId && this.sessionValidatedSkippedChildIds.has(prevChildNodeId)) {
+			if (
+				prevChildNodeId &&
+				(this.sessionValidatedSkippedChildIds.has(prevChildNodeId) || slideDiff?.validatedByComment)
+			) {
 				this.activeModal.markChildHeadingVisualRead("data-node-id", prevChildNodeId);
 			}
 		}
 
-		// 2. Mark individual diff units inside the newly focused block as read
+		// 2. Track individual diff units inside the newly focused block in memory (even when the slide
+		//    was already marked seen via comment) and persist newly seen units to disk when needed.
 		let uiDirtyChanged = false;
 
-		if (slideDiff && slideDiff.hasChanges && !this.isSlideDiffLogicallyClean(slideDiff)) {
+		if (slideDiff && slideDiff.hasChanges) {
 			const blockUnitIds = this.extractDiffUnitIdsFromBlock(focusedBlockEl, contentEl);
 			if (blockUnitIds.length > 0) {
-				if (!slideDiff.sessionValidatedUnitIds) {
-					slideDiff.sessionValidatedUnitIds = new Set<string>();
+				recordUnitIds(blockUnitIds);
+			}
+			if (!wasLogicallyClean && newlyValidated.length > 0) {
+				const allUnits = slideDiff.unreadUnitIds || [];
+				const slideCompleted =
+					allUnits.length > 0 &&
+					allUnits.every((id) => slideDiff.sessionValidatedUnitIds!.has(id));
+
+				if (slideCompleted) {
+					ctx.dirtySlideKeys = ctx.dirtySlideKeys.filter((k) => k !== slideDiff.slideKey);
+					ctx.totalDirtySlides = ctx.dirtySlideKeys.length;
+					this.recomputeDescendantDirtyNodeIds(ctx);
+					uiDirtyChanged = true;
 				}
-				const newlyValidated = blockUnitIds.filter(
-					(id) => !slideDiff.sessionValidatedUnitIds!.has(id)
+
+				const markRes = await this.baselinesStore.markDiffUnitsSeen(
+					this.activeSourcePath,
+					slideDiff.slideKey,
+					newlyValidated,
+					{
+						slideCompleted,
+						slideOwnMarkdown: node.isVirtualDeleted ? "" : slideDiff.rawNewMarkdown,
+						slideHash: slideDiff.currentHash,
+						allDirtySlideKeys: ctx.dirtySlideKeys,
+						currentHashesByKey: ctx.currentHashesByKey,
+					}
 				);
-				if (newlyValidated.length > 0) {
-					for (const uid of newlyValidated) {
-						slideDiff.sessionValidatedUnitIds.add(uid);
-					}
-					const allUnits = slideDiff.unreadUnitIds || [];
-					const slideCompleted =
-						allUnits.length > 0 &&
-						allUnits.every((id) => slideDiff.sessionValidatedUnitIds!.has(id));
-
-					if (slideCompleted) {
-						ctx.dirtySlideKeys = ctx.dirtySlideKeys.filter((k) => k !== slideDiff.slideKey);
-						ctx.totalDirtySlides = ctx.dirtySlideKeys.length;
-						this.recomputeDescendantDirtyNodeIds(ctx);
-						uiDirtyChanged = true;
-					}
-
-					const markRes = await this.baselinesStore.markDiffUnitsSeen(
-						this.activeSourcePath,
-						slideDiff.slideKey,
-						newlyValidated,
-						{
-							slideCompleted,
-							slideOwnMarkdown: node.isVirtualDeleted ? "" : slideDiff.rawNewMarkdown,
-							slideHash: slideDiff.currentHash,
-							allDirtySlideKeys: ctx.dirtySlideKeys,
-							currentHashesByKey: ctx.currentHashesByKey,
-						}
-					);
-					if (this.activeIsPdf && markRes.purgedNote) {
-						await this.syncValidatedPdfCacheStateIfClean();
-					}
+				if (this.activeIsPdf && markRes.purgedNote) {
+					await this.syncValidatedPdfCacheStateIfClean();
 				}
 			}
 		}
