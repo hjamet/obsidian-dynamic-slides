@@ -27,6 +27,10 @@ export interface SlideDiffInfo {
 	addedCount: number;
 	removedCount: number;
 	currentHash: string;
+	/** Deterministic content-hashed IDs of unread diff units currently rendered on this slide. */
+	unreadUnitIds?: string[];
+	/** Diff unit IDs consulted via ArrowUp/ArrowDown during the current slide visit. */
+	sessionValidatedUnitIds?: Set<string>;
 }
 
 export interface DeletedSectionItem {
@@ -382,24 +386,32 @@ function computeOpcodes(a: string[], b: string[]): DiffOpcode[] {
 	return ops;
 }
 
-function wrapBlockSpan(block: string, isInsert: boolean): string {
+function makeDiffUnitId(prefix: string, sig: string, counts: Map<string, number>): string {
+	const base = `${prefix}:${hashText(sig)}`;
+	const occ = (counts.get(base) || 0) + 1;
+	counts.set(base, occ);
+	return occ === 1 ? base : `${base}#${occ}`;
+}
+
+function wrapBlockSpan(block: string, isInsert: boolean, unitId?: string): string {
 	const tag = isInsert ? "ins" : "del";
 	const cls = isInsert ? "dv-ins" : "dv-del";
+	const unitAttr = unitId ? ` data-sf-diff-unit="${unitId}"` : "";
 	const parsedFence = parseFencedBlock(block);
 	if (parsedFence) {
 		if (parsedFence.lang) {
 			// Keep language-tagged fenced blocks (mermaid, chess-pgn, chess-study, dataview, code, etc.)
 			// renderable by Obsidian's MarkdownCodeBlockProcessor & syntax highlighter inside a diff container.
-			return `<div class="dv-block-${tag}">\n\n${block}\n\n</div>`;
+			return `<div class="dv-block-${tag}"${unitAttr}>\n\n${block}\n\n</div>`;
 		}
-		return `<pre class="dv-pre-${tag}"><code>${escapeHtml(parsedFence.inner)}</code></pre>`;
+		return `<pre class="dv-pre-${tag}"${unitAttr}><code>${escapeHtml(parsedFence.inner)}</code></pre>`;
 	}
 	// Preserve list / task / blockquote prefix outside inline span for single-line items
 	const prefixMatch = block.match(/^(\s*(?:>+\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+))([\s\S]*)$/);
 	if (prefixMatch && !prefixMatch[2].includes("\n")) {
-		return `${prefixMatch[1]}<${tag} class="${cls}">${prefixMatch[2]}</${tag}>`;
+		return `${prefixMatch[1]}<${tag} class="${cls}"${unitAttr}>${prefixMatch[2]}</${tag}>`;
 	}
-	return `<div class="dv-block-${tag}">\n\n${block}\n\n</div>`;
+	return `<div class="dv-block-${tag}"${unitAttr}>\n\n${block}\n\n</div>`;
 }
 
 interface HighlightParseResult {
@@ -487,7 +499,8 @@ function stripHighlightMarkersForCompare(block: string): string {
 function diffTwoBlocks(
 	oldB: string,
 	newB: string,
-	blockDiffThreshold: number
+	blockDiffThreshold: number,
+	unitId?: string
 ): { out: string; ins: number; del: number } | null {
 	if (oldB === newB) return { out: newB, ins: 0, del: 0 };
 
@@ -528,7 +541,7 @@ function diffTwoBlocks(
 		if (newCallout) {
 			const oRest = oldCallout ? oldStripped.slice(oldCallout[1].length) : oldStripped;
 			const nRest = newStripped.slice(newCallout[1].length);
-			const sub = diffTwoBlocks(oRest, nRest, blockDiffThreshold);
+			const sub = diffTwoBlocks(oRest, nRest, blockDiffThreshold, unitId);
 			if (!sub) return null;
 			const reQuoted = `${newCallout[1]}${sub.out}`
 				.split("\n")
@@ -536,7 +549,7 @@ function diffTwoBlocks(
 				.join("\n");
 			return { out: reQuoted, ins: sub.ins, del: sub.del };
 		}
-		const sub = diffTwoBlocks(oldStripped, newStripped, blockDiffThreshold);
+		const sub = diffTwoBlocks(oldStripped, newStripped, blockDiffThreshold, unitId);
 		if (!sub) return null;
 		const reQuoted = sub.out
 			.split("\n")
@@ -601,6 +614,7 @@ function diffTwoBlocks(
 		return outSeg;
 	};
 
+	const unitAttr = unitId ? ` data-sf-diff-unit="${unitId}"` : "";
 	let out = prefix;
 	let ins = 0;
 	let del = 0;
@@ -610,7 +624,7 @@ function diffTwoBlocks(
 		} else if (op.tag === "delete") {
 			const seg = aToks.slice(op.i1, op.i2).join("");
 			if (seg.trim()) {
-				out += `<del class="dv-del">${seg}</del>`;
+				out += `<del class="dv-del"${unitAttr}>${seg}</del>`;
 				del++;
 			} else {
 				out += seg;
@@ -618,7 +632,7 @@ function diffTwoBlocks(
 		} else if (op.tag === "insert") {
 			const rawSeg = bToks.slice(op.j1, op.j2).join("");
 			if (rawSeg.trim()) {
-				out += `<ins class="dv-ins">${renderNewSlice(op.j1, op.j2)}</ins>`;
+				out += `<ins class="dv-ins"${unitAttr}>${renderNewSlice(op.j1, op.j2)}</ins>`;
 				ins++;
 			} else {
 				out += renderNewSlice(op.j1, op.j2);
@@ -627,14 +641,14 @@ function diffTwoBlocks(
 			const delSeg = aToks.slice(op.i1, op.i2).join("");
 			const rawInsSeg = bToks.slice(op.j1, op.j2).join("");
 			if (delSeg.trim()) {
-				out += `<del class="dv-del">${delSeg}</del>`;
+				out += `<del class="dv-del"${unitAttr}>${delSeg}</del>`;
 				del++;
 			}
 			if (delSeg.trim() && rawInsSeg.trim()) {
 				out += " ";
 			}
 			if (rawInsSeg.trim()) {
-				out += `<ins class="dv-ins">${renderNewSlice(op.j1, op.j2)}</ins>`;
+				out += `<ins class="dv-ins"${unitAttr}>${renderNewSlice(op.j1, op.j2)}</ins>`;
 				ins++;
 			}
 		}
@@ -657,9 +671,19 @@ function titleSimilarity(a: string, b: string): number {
 export function diffSingleSlideMarkdown(
 	oldSlideMd: string | null,
 	newSlideMd: string,
-	blockDiffThreshold: number
-): { diffMarkdown: string; addedCount: number; removedCount: number; hasChanges: boolean } {
+	blockDiffThreshold: number,
+	seenUnitIds?: ReadonlySet<string>
+): {
+	diffMarkdown: string;
+	addedCount: number;
+	removedCount: number;
+	hasChanges: boolean;
+	unreadUnitIds: string[];
+} {
 	const cleanNew = newSlideMd.replace(/\r\n/g, "\n").trim();
+	const unitCounts = new Map<string, number>();
+	const unreadUnitIds: string[] = [];
+
 	if (oldSlideMd === null) {
 		// Newly added slide
 		const lines = cleanNew.split("\n");
@@ -669,19 +693,33 @@ export function diffSingleSlideMarkdown(
 		let addedCount = 0;
 		let bodyLines = lines;
 		if (headMatch) {
-			outParts.push(`${headMatch[1]} <ins class="dv-ins">${headMatch[2].trim()}</ins>`);
-			addedCount++;
+			const titleText = headMatch[2].trim();
+			const hUnitId = makeDiffUnitId("h", `->${stripHighlightMarkersForCompare(titleText)}`, unitCounts);
+			if (seenUnitIds?.has(hUnitId)) {
+				outParts.push(`${headMatch[1]} ${titleText}`);
+			} else {
+				outParts.push(`${headMatch[1]} <ins class="dv-ins" data-sf-diff-unit="${hUnitId}">${titleText}</ins>`);
+				addedCount++;
+				unreadUnitIds.push(hUnitId);
+			}
 			bodyLines = lines.slice(1);
 		}
 		for (const b of splitSectionIntoBlocks(bodyLines)) {
-			outParts.push(wrapBlockSpan(b, true));
-			addedCount++;
+			const bUnitId = makeDiffUnitId("ins", stripHighlightMarkersForCompare(b), unitCounts);
+			if (seenUnitIds?.has(bUnitId)) {
+				outParts.push(b);
+			} else {
+				outParts.push(wrapBlockSpan(b, true, bUnitId));
+				addedCount++;
+				unreadUnitIds.push(bUnitId);
+			}
 		}
 		return {
 			diffMarkdown: outParts.join("\n\n"),
 			addedCount,
 			removedCount: 0,
-			hasChanges: addedCount > 0,
+			hasChanges: unreadUnitIds.length > 0 && addedCount > 0,
+			unreadUnitIds,
 		};
 	}
 
@@ -692,6 +730,7 @@ export function diffSingleSlideMarkdown(
 			addedCount: 0,
 			removedCount: 0,
 			hasChanges: false,
+			unreadUnitIds: [],
 		};
 	}
 
@@ -711,24 +750,44 @@ export function diffSingleSlideMarkdown(
 		newBodyLines = newLines.slice(1);
 		const oTitle = oldHead[2].trim();
 		const nTitle = newHead[2].trim();
-		if (oTitle !== nTitle) {
-			const hDiff = diffTwoBlocks(oTitle, nTitle, blockDiffThreshold);
-			if (hDiff) {
-				outParts.push(`${newHead[1]} ${hDiff.out}`);
-				addedCount += hDiff.ins;
-				removedCount += hDiff.del;
+		const oTitleClean = stripHighlightMarkersForCompare(oTitle);
+		const nTitleClean = stripHighlightMarkersForCompare(nTitle);
+		if (oTitleClean !== nTitleClean) {
+			const hUnitId = makeDiffUnitId("h", `${oTitleClean}->${nTitleClean}`, unitCounts);
+			if (seenUnitIds?.has(hUnitId)) {
+				outParts.push(`${newHead[1]} ${nTitle}`);
 			} else {
-				outParts.push(`${newHead[1]} <del class="dv-del">${oTitle}</del> <ins class="dv-ins">${nTitle}</ins>`);
-				addedCount++;
-				removedCount++;
+				const hDiff = diffTwoBlocks(oTitle, nTitle, blockDiffThreshold, hUnitId);
+				if (hDiff && (hDiff.ins > 0 || hDiff.del > 0)) {
+					outParts.push(`${newHead[1]} ${hDiff.out}`);
+					addedCount += hDiff.ins;
+					removedCount += hDiff.del;
+					unreadUnitIds.push(hUnitId);
+				} else if (!hDiff) {
+					outParts.push(
+						`${newHead[1]} <del class="dv-del" data-sf-diff-unit="${hUnitId}">${oTitle}</del> <ins class="dv-ins" data-sf-diff-unit="${hUnitId}">${nTitle}</ins>`
+					);
+					addedCount++;
+					removedCount++;
+					unreadUnitIds.push(hUnitId);
+				} else {
+					outParts.push(`${newHead[1]} ${nTitle}`);
+				}
 			}
 		} else {
 			outParts.push(`${newHead[1]} ${nTitle}`);
 		}
 	} else if (newHead) {
 		newBodyLines = newLines.slice(1);
-		outParts.push(`${newHead[1]} <ins class="dv-ins">${newHead[2].trim()}</ins>`);
-		addedCount++;
+		const titleText = newHead[2].trim();
+		const hUnitId = makeDiffUnitId("h", `->${stripHighlightMarkersForCompare(titleText)}`, unitCounts);
+		if (seenUnitIds?.has(hUnitId)) {
+			outParts.push(`${newHead[1]} ${titleText}`);
+		} else {
+			outParts.push(`${newHead[1]} <ins class="dv-ins" data-sf-diff-unit="${hUnitId}">${titleText}</ins>`);
+			addedCount++;
+			unreadUnitIds.push(hUnitId);
+		}
 	}
 
 	const oBlocks = splitSectionIntoBlocks(oldBodyLines);
@@ -737,6 +796,27 @@ export function diffSingleSlideMarkdown(
 	const nBlockKeys = nBlocks.map(stripHighlightMarkersForCompare);
 	const ops = computeOpcodes(oBlockKeys, nBlockKeys);
 
+	const emitDeletedBlock = (oldBlock: string, oldKey: string) => {
+		const delUnitId = makeDiffUnitId("del", oldKey, unitCounts);
+		if (seenUnitIds?.has(delUnitId)) {
+			return;
+		}
+		outParts.push(wrapBlockSpan(oldBlock, false, delUnitId));
+		removedCount++;
+		unreadUnitIds.push(delUnitId);
+	};
+
+	const emitInsertedBlock = (newBlock: string, newKey: string) => {
+		const insUnitId = makeDiffUnitId("ins", newKey, unitCounts);
+		if (seenUnitIds?.has(insUnitId)) {
+			outParts.push(newBlock);
+			return;
+		}
+		outParts.push(wrapBlockSpan(newBlock, true, insUnitId));
+		addedCount++;
+		unreadUnitIds.push(insUnitId);
+	};
+
 	for (const op of ops) {
 		if (op.tag === "equal") {
 			for (let k = op.j1; k < op.j2; k++) {
@@ -744,38 +824,54 @@ export function diffSingleSlideMarkdown(
 			}
 		} else if (op.tag === "delete") {
 			for (let k = op.i1; k < op.i2; k++) {
-				outParts.push(wrapBlockSpan(oBlocks[k], false));
-				removedCount++;
+				emitDeletedBlock(oBlocks[k], oBlockKeys[k]);
 			}
 		} else if (op.tag === "insert") {
 			for (let k = op.j1; k < op.j2; k++) {
-				outParts.push(wrapBlockSpan(nBlocks[k], true));
-				addedCount++;
+				emitInsertedBlock(nBlocks[k], nBlockKeys[k]);
 			}
 		} else if (op.tag === "replace") {
 			const delSlice = oBlocks.slice(op.i1, op.i2);
+			const delKeySlice = oBlockKeys.slice(op.i1, op.i2);
 			const insSlice = nBlocks.slice(op.j1, op.j2);
+			const insKeySlice = nBlockKeys.slice(op.j1, op.j2);
 			const pairCount = Math.min(delSlice.length, insSlice.length);
 			for (let p = 0; p < pairCount; p++) {
-				const inline = diffTwoBlocks(delSlice[p], insSlice[p], blockDiffThreshold);
-				if (inline) {
-					outParts.push(inline.out);
-					addedCount += inline.ins;
-					removedCount += inline.del;
+				const probe = diffTwoBlocks(delSlice[p], insSlice[p], blockDiffThreshold);
+				if (probe) {
+					if (probe.ins === 0 && probe.del === 0) {
+						outParts.push(probe.out);
+					} else {
+						const repUnitId = makeDiffUnitId(
+							"rep",
+							`${delKeySlice[p]}\n->\n${insKeySlice[p]}`,
+							unitCounts
+						);
+						if (seenUnitIds?.has(repUnitId)) {
+							outParts.push(insSlice[p]);
+						} else {
+							const tagged = diffTwoBlocks(delSlice[p], insSlice[p], blockDiffThreshold, repUnitId);
+							if (tagged) {
+								outParts.push(tagged.out);
+								addedCount += tagged.ins;
+								removedCount += tagged.del;
+								unreadUnitIds.push(repUnitId);
+							} else {
+								emitDeletedBlock(delSlice[p], delKeySlice[p]);
+								emitInsertedBlock(insSlice[p], insKeySlice[p]);
+							}
+						}
+					}
 				} else {
-					outParts.push(wrapBlockSpan(delSlice[p], false));
-					outParts.push(wrapBlockSpan(insSlice[p], true));
-					removedCount++;
-					addedCount++;
+					emitDeletedBlock(delSlice[p], delKeySlice[p]);
+					emitInsertedBlock(insSlice[p], insKeySlice[p]);
 				}
 			}
 			for (let p = pairCount; p < delSlice.length; p++) {
-				outParts.push(wrapBlockSpan(delSlice[p], false));
-				removedCount++;
+				emitDeletedBlock(delSlice[p], delKeySlice[p]);
 			}
 			for (let p = pairCount; p < insSlice.length; p++) {
-				outParts.push(wrapBlockSpan(insSlice[p], true));
-				addedCount++;
+				emitInsertedBlock(insSlice[p], insKeySlice[p]);
 			}
 		}
 	}
@@ -784,7 +880,8 @@ export function diffSingleSlideMarkdown(
 		diffMarkdown: outParts.join("\n\n"),
 		addedCount,
 		removedCount,
-		hasChanges: addedCount > 0 || removedCount > 0,
+		hasChanges: unreadUnitIds.length > 0 && (addedCount > 0 || removedCount > 0),
+		unreadUnitIds,
 	};
 }
 
@@ -808,15 +905,48 @@ function bodyWordSimilarity(oldBody: string, newBody: string): number {
 	return (2 * inter) / (setA.size + setB.size);
 }
 
-function buildDeletedSectionDiffMarkdown(slice: FlatSectionSlice): string {
+export function diffDeletedSlideMarkdown(
+	rawOldMarkdown: string,
+	level: number,
+	title: string,
+	seenUnitIds?: ReadonlySet<string>
+): { diffMarkdown: string; removedCount: number; unreadUnitIds: string[] } {
+	const lines = rawOldMarkdown.replace(/\r\n/g, "\n").split("\n");
+	const headMatch = (lines[0] || "").match(/^(#{1,6})\s+(.+)$/);
+	const bodyLines = headMatch ? lines.slice(1) : lines;
+	const unitCounts = new Map<string, number>();
+	const unreadUnitIds: string[] = [];
 	const outParts: string[] = [];
-	const hashes = "#".repeat(Math.min(6, Math.max(1, slice.level || 2)));
-	outParts.push(`${hashes} <del class="dv-del">${slice.title}</del>`);
-	outParts.push(`<div class="slideflow-deleted-sections-title">Section removed since last review</div>`);
-	for (const b of splitSectionIntoBlocks(slice.ownLines)) {
-		outParts.push(wrapBlockSpan(b, false));
+	const hashes = "#".repeat(Math.min(6, Math.max(1, level || 2)));
+
+	const hUnitId = makeDiffUnitId("hdel", stripHighlightMarkersForCompare(title), unitCounts);
+	if (seenUnitIds?.has(hUnitId)) {
+		outParts.push(`${hashes} ${title}`);
+	} else {
+		outParts.push(`${hashes} <del class="dv-del" data-sf-diff-unit="${hUnitId}">${title}</del>`);
+		unreadUnitIds.push(hUnitId);
 	}
-	return outParts.join("\n\n");
+	outParts.push(`<div class="slideflow-deleted-sections-title">Section removed since last review</div>`);
+	for (const b of splitSectionIntoBlocks(bodyLines)) {
+		const delUnitId = makeDiffUnitId("del", stripHighlightMarkersForCompare(b), unitCounts);
+		if (seenUnitIds?.has(delUnitId)) {
+			continue;
+		}
+		outParts.push(wrapBlockSpan(b, false, delUnitId));
+		unreadUnitIds.push(delUnitId);
+	}
+	return {
+		diffMarkdown: outParts.join("\n\n"),
+		removedCount: unreadUnitIds.length,
+		unreadUnitIds,
+	};
+}
+
+function buildDeletedSectionDiffMarkdown(
+	slice: FlatSectionSlice,
+	seenUnitIds?: ReadonlySet<string>
+): { diffMarkdown: string; removedCount: number; unreadUnitIds: string[] } {
+	return diffDeletedSlideMarkdown(slice.ownMarkdown, slice.level, slice.title, seenUnitIds);
 }
 
 export function buildNoteDiffContext(
@@ -825,7 +955,8 @@ export function buildNoteDiffContext(
 	currentMarkdown: string,
 	flatNodes: SectionNode[],
 	seenSlides: Record<string, SeenSlideRecord> = {},
-	blockDiffThreshold: number = DEFAULT_BLOCK_DIFF_THRESHOLD
+	blockDiffThreshold: number = DEFAULT_BLOCK_DIFF_THRESHOLD,
+	seenDiffUnits: Record<string, string[]> = {}
 ): NoteDiffContext {
 	const oldSlices = splitMarkdownIntoFlatOwnSections(baselineMarkdown);
 	const usedOld = new Set<number>();
@@ -939,9 +1070,20 @@ export function buildNoteDiffContext(
 				addedCount: 0,
 				removedCount: 0,
 				currentHash,
+				unreadUnitIds: [],
 			};
 		} else {
-			const res = diffSingleSlideMarkdown(effectiveOldMd, currentOwnMd, blockDiffThreshold);
+			const persistedSeenUnits = seenDiffUnits[slideKey];
+			const seenUnitSet =
+				persistedSeenUnits && persistedSeenUnits.length > 0
+					? new Set(persistedSeenUnits)
+					: undefined;
+			const res = diffSingleSlideMarkdown(
+				effectiveOldMd,
+				currentOwnMd,
+				blockDiffThreshold,
+				seenUnitSet
+			);
 			info = {
 				slideKey,
 				hasChanges: res.hasChanges,
@@ -951,6 +1093,7 @@ export function buildNoteDiffContext(
 				addedCount: res.addedCount,
 				removedCount: res.removedCount,
 				currentHash,
+				unreadUnitIds: res.unreadUnitIds,
 			};
 		}
 
@@ -1016,7 +1159,14 @@ export function buildNoteDiffContext(
 		const isTitleOnly = bodyOnly.length === 0 && !hasDeletedChild;
 
 		const id = `deleted-section-${idx}`;
-		const diffMarkdown = buildDeletedSectionDiffMarkdown(o);
+		const persistedDelUnits = seenDiffUnits[delSlideKey];
+		const delSeenSet =
+			persistedDelUnits && persistedDelUnits.length > 0 ? new Set(persistedDelUnits) : undefined;
+		const delRendered = buildDeletedSectionDiffMarkdown(o, delSeenSet);
+		if (!isTitleOnly && delRendered.unreadUnitIds.length === 0) {
+			continue;
+		}
+		const diffMarkdown = delRendered.diffMarkdown;
 		const displayTitle = stripHeadingLinksToPlainText(o.title) || o.title;
 		const parentMatchedNodeId =
 			o.parentSliceIdx !== null ? matchedNodeIdByOldIdx.get(o.parentSliceIdx) ?? null : null;
@@ -1044,8 +1194,9 @@ export function buildNoteDiffContext(
 				rawNewMarkdown: "",
 				rawOldMarkdown: o.ownMarkdown,
 				addedCount: 0,
-				removedCount: Math.max(1, splitSectionIntoBlocks(o.ownLines).length),
+				removedCount: Math.max(1, delRendered.removedCount),
 				currentHash: delHash,
+				unreadUnitIds: delRendered.unreadUnitIds,
 			});
 		}
 		dirtySlideKeys.push(delSlideKey);

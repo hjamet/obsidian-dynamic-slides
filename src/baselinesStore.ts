@@ -35,6 +35,7 @@ export interface UnreadBaselineEntry {
 	updatedBy?: string;
 	summary?: string;
 	seenSlides?: Record<string, SeenSlideRecord>;
+	seenDiffUnits?: Record<string, string[]>;
 }
 
 export interface UnreadBaselinesPayload {
@@ -151,9 +152,18 @@ export class BaselinesStore {
 		const norm = normalizeVaultPath(notePath);
 		const entry = this.cache.notes[norm];
 		if (!entry) return null;
+		const clonedUnits: Record<string, string[]> = {};
+		if (entry.seenDiffUnits) {
+			for (const [k, arr] of Object.entries(entry.seenDiffUnits)) {
+				if (Array.isArray(arr) && arr.length > 0) {
+					clonedUnits[k] = [...arr];
+				}
+			}
+		}
 		return {
 			...entry,
 			seenSlides: { ...(entry.seenSlides || {}) },
+			seenDiffUnits: clonedUnits,
 		};
 	}
 
@@ -219,6 +229,13 @@ export class BaselinesStore {
 
 			for (const item of items) {
 				upsert(item.slideKey, currentHashesByKey[item.slideKey] || hashText(item.text), item.text);
+				if (entry.seenDiffUnits && Object.prototype.hasOwnProperty.call(entry.seenDiffUnits, item.slideKey)) {
+					delete entry.seenDiffUnits[item.slideKey];
+					if (Object.keys(entry.seenDiffUnits).length === 0) {
+						delete entry.seenDiffUnits;
+					}
+					changed = true;
+				}
 			}
 			if (deletedSectionsHash) {
 				upsert("__deleted__", deletedSectionsHash, "");
@@ -234,6 +251,85 @@ export class BaselinesStore {
 			if (allSeen) {
 				delete data.notes[norm];
 				return { changed: true, result: { purgedNote: true } };
+			}
+			return { changed, result: { purgedNote: false } };
+		});
+	}
+
+	/**
+	 * Marks individual diff units (paragraphs / list items / blocks / headings) as read
+	 * on a slide after navigating to them via ArrowUp / ArrowDown.
+	 * When `opts.slideCompleted` is true, promotes the slide to `seenSlides` (clearing its
+	 * partial `seenDiffUnits` entry) and purges the entire note from `_agents/unread_baselines.json`
+	 * once every dirty slide of the note has been seen.
+	 */
+	public markDiffUnitsSeen(
+		notePath: string,
+		slideKey: string,
+		unitIds: string[],
+		opts: {
+			slideCompleted: boolean;
+			slideOwnMarkdown: string;
+			slideHash: string;
+			allDirtySlideKeys: string[];
+			currentHashesByKey: Record<string, string>;
+		}
+	): Promise<{ purgedNote: boolean }> {
+		const norm = normalizeVaultPath(notePath);
+		return this.transact<{ purgedNote: boolean }>((data) => {
+			const entry = data.notes[norm];
+			if (!entry) {
+				return { changed: false, result: { purgedNote: true } };
+			}
+
+			let changed = false;
+			const nowIso = new Date().toISOString();
+
+			if (opts.slideCompleted) {
+				const seen = entry.seenSlides || {};
+				const prev = seen[slideKey];
+				if (!prev || prev.hash !== opts.slideHash || prev.text !== opts.slideOwnMarkdown) {
+					seen[slideKey] = {
+						hash: opts.slideHash,
+						text: opts.slideOwnMarkdown,
+						seenAt: nowIso,
+					};
+					entry.seenSlides = seen;
+					changed = true;
+				}
+				if (entry.seenDiffUnits && Object.prototype.hasOwnProperty.call(entry.seenDiffUnits, slideKey)) {
+					delete entry.seenDiffUnits[slideKey];
+					if (Object.keys(entry.seenDiffUnits).length === 0) {
+						delete entry.seenDiffUnits;
+					}
+					changed = true;
+				}
+
+				const allSeen = opts.allDirtySlideKeys.every((k) => {
+					const rec = seen[k];
+					return Boolean(rec && rec.hash === opts.currentHashesByKey[k]);
+				});
+				if (allSeen) {
+					delete data.notes[norm];
+					return { changed: true, result: { purgedNote: true } };
+				}
+				return { changed, result: { purgedNote: false } };
+			}
+
+			if (unitIds.length === 0) {
+				return { changed: false, result: { purgedNote: false } };
+			}
+
+			const unitsMap = entry.seenDiffUnits || {};
+			const existing = new Set<string>(Array.isArray(unitsMap[slideKey]) ? unitsMap[slideKey] : []);
+			const beforeSize = existing.size;
+			for (const u of unitIds) {
+				if (u) existing.add(u);
+			}
+			if (existing.size !== beforeSize) {
+				unitsMap[slideKey] = Array.from(existing);
+				entry.seenDiffUnits = unitsMap;
+				changed = true;
 			}
 			return { changed, result: { purgedNote: false } };
 		});
@@ -390,10 +486,21 @@ export class BaselinesStore {
 						delete seen[key];
 						seenChanged = true;
 					}
+					if (entry.seenDiffUnits && Object.prototype.hasOwnProperty.call(entry.seenDiffUnits, key)) {
+						delete entry.seenDiffUnits[key];
+						anyChanged = true;
+					}
 				}
 			}
 
 			if (opts.archivedSlideKey) {
+				if (
+					entry.seenDiffUnits &&
+					Object.prototype.hasOwnProperty.call(entry.seenDiffUnits, opts.archivedSlideKey)
+				) {
+					delete entry.seenDiffUnits[opts.archivedSlideKey];
+					anyChanged = true;
+				}
 				const seenText = (opts.archivedSlideOwnMarkdown || opts.archivedHeadingLine)
 					.replace(/\r\n/g, "\n")
 					.trim();
@@ -479,6 +586,13 @@ export class BaselinesStore {
 						delete seen[key];
 						seenChanged = true;
 					}
+					if (entry.seenDiffUnits && Object.prototype.hasOwnProperty.call(entry.seenDiffUnits, key)) {
+						delete entry.seenDiffUnits[key];
+						anyChanged = true;
+					}
+				}
+				if (entry.seenDiffUnits && Object.keys(entry.seenDiffUnits).length === 0) {
+					delete entry.seenDiffUnits;
 				}
 			}
 

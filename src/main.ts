@@ -17,6 +17,7 @@ import {
 	buildNoteDiffContext,
 	DEFAULT_BLOCK_DIFF_THRESHOLD,
 	DeletedSectionItem,
+	diffDeletedSlideMarkdown,
 	diffSingleSlideMarkdown,
 	hashText,
 	normalizeTitle,
@@ -256,6 +257,8 @@ export default class SlideFlowPlugin extends Plugin {
 	private isArchivingSlide: boolean = false;
 	private isDeletingSlide: boolean = false;
 	private diffJumpSeq: number = 0;
+	private sessionValidatedInlineDelIds: Set<string> = new Set();
+	private sessionValidatedSkippedChildIds: Set<string> = new Set();
 
 	async onload() {
 		console.log("Loading SlideFlow plugin");
@@ -752,7 +755,8 @@ export default class SlideFlowPlugin extends Plugin {
 			markdownText,
 			flatNodes,
 			entry.seenSlides || {},
-			this.settings.blockDiffThreshold
+			this.settings.blockDiffThreshold,
+			entry.seenDiffUnits || {}
 		);
 
 		if (ctx.totalDirtySlides === 0 && ctx.deletedSections.length === 0) {
@@ -881,22 +885,41 @@ export default class SlideFlowPlugin extends Plugin {
 		});
 	}
 
+	private isSlideDiffLogicallyClean(info: SlideDiffInfo | undefined | null): boolean {
+		if (!info || !info.hasChanges) return true;
+		if (info.validatedByComment) return true;
+		if (
+			info.unreadUnitIds &&
+			info.unreadUnitIds.length > 0 &&
+			info.sessionValidatedUnitIds &&
+			info.unreadUnitIds.every((id) => info.sessionValidatedUnitIds!.has(id))
+		) {
+			return true;
+		}
+		return false;
+	}
+
+	private getUnreadInlineDels(nodeId: string): DeletedSectionItem[] {
+		const items = this.activeDiffContext?.inlineDeletedByParentId.get(nodeId) || [];
+		if (this.sessionValidatedInlineDelIds.size === 0) return items;
+		return items.filter((d) => !this.sessionValidatedInlineDelIds.has(d.id));
+	}
+
 	private hasNodeUnreadDiff(node: SectionNode | null): boolean {
 		if (!this.activeDiffContext || !node) return false;
 		const info = this.activeDiffContext.slideDiffs.get(node.id);
-		if (info?.hasChanges && !info.validatedByComment) return true;
-		const inlineDels = this.activeDiffContext.inlineDeletedByParentId.get(node.id);
-		return Boolean(inlineDels && inlineDels.length > 0);
+		if (info && !this.isSlideDiffLogicallyClean(info)) return true;
+		return this.getUnreadInlineDels(node.id).length > 0;
 	}
 
 	private getDirtyNodeIdSet(): Set<string> {
 		const set = new Set<string>();
 		if (!this.activeDiffContext) return set;
 		for (const [nodeId, info] of this.activeDiffContext.slideDiffs.entries()) {
-			if (info.hasChanges && !info.validatedByComment) set.add(nodeId);
+			if (!this.isSlideDiffLogicallyClean(info)) set.add(nodeId);
 		}
-		for (const [parentId, items] of this.activeDiffContext.inlineDeletedByParentId.entries()) {
-			if (items.length > 0) set.add(parentId);
+		for (const [parentId] of this.activeDiffContext.inlineDeletedByParentId.entries()) {
+			if (this.getUnreadInlineDels(parentId).length > 0) set.add(parentId);
 		}
 		return set;
 	}
@@ -965,32 +988,112 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	/**
-	 * When leaving a slide that was already validated by a comment (where we kept the diff
-	 * visually rendered only while still on that slide), finalize clearing its visual diff.
+	 * When leaving a slide that had diffs validated during this visit (via comment OR individual
+	 * paragraph reading via ArrowUp/ArrowDown), finalize clearing its validated units/sections
+	 * so returning to that slide renders only genuinely remaining unread diffs.
 	 */
-	private finalizeCommentValidatedNode(prevNode: SectionNode): void {
+	private finalizeSessionValidatedNode(prevNode: SectionNode): void {
 		const ctx = this.activeDiffContext;
+		const clearedInlineIds = new Set(this.sessionValidatedInlineDelIds);
+		const clearedSkippedChildIds = new Set(this.sessionValidatedSkippedChildIds);
+		this.sessionValidatedInlineDelIds.clear();
+		this.sessionValidatedSkippedChildIds.clear();
 		if (!ctx) return;
 
-		const slideDiff = ctx.slideDiffs.get(prevNode.id);
-		if (!slideDiff || !slideDiff.validatedByComment) return;
+		let anyMutation = false;
 
-		slideDiff.hasChanges = false;
-		slideDiff.validatedByComment = false;
-		slideDiff.diffMarkdown = slideDiff.rawNewMarkdown;
-		slideDiff.rawOldMarkdown = slideDiff.rawNewMarkdown;
-		slideDiff.addedCount = 0;
-		slideDiff.removedCount = 0;
-
-		if (prevNode.isVirtualDeleted) {
-			ctx.deletedSections = ctx.deletedSections.filter((d) => d.id !== prevNode.id);
-			this.removeVirtualDeletedNode(prevNode);
+		if (clearedInlineIds.size > 0) {
+			const existingInline = ctx.inlineDeletedByParentId.get(prevNode.id) || [];
+			const remainingInline = existingInline.filter((d) => !clearedInlineIds.has(d.id));
+			if (remainingInline.length !== existingInline.length) {
+				if (remainingInline.length === 0) {
+					ctx.inlineDeletedByParentId.delete(prevNode.id);
+				} else {
+					ctx.inlineDeletedByParentId.set(prevNode.id, remainingInline);
+				}
+				ctx.deletedSections = ctx.deletedSections.filter((d) => !clearedInlineIds.has(d.id));
+				anyMutation = true;
+			}
 		}
 
-		this.recomputeDescendantDirtyNodeIds(ctx);
-		if (ctx.totalDirtySlides === 0 && ctx.deletedSections.length === 0) {
-			this.activeDiffContext = null;
-			this.diffEnabled = false;
+		if (clearedSkippedChildIds.size > 0) {
+			for (const chId of clearedSkippedChildIds) {
+				const chInfo = ctx.slideDiffs.get(chId);
+				if (chInfo && chInfo.hasChanges) {
+					chInfo.hasChanges = false;
+					chInfo.validatedByComment = false;
+					chInfo.diffMarkdown = chInfo.rawNewMarkdown;
+					chInfo.rawOldMarkdown = chInfo.rawNewMarkdown;
+					chInfo.addedCount = 0;
+					chInfo.removedCount = 0;
+					chInfo.unreadUnitIds = [];
+					chInfo.sessionValidatedUnitIds = undefined;
+					anyMutation = true;
+				}
+			}
+		}
+
+		const slideDiff = ctx.slideDiffs.get(prevNode.id);
+		if (slideDiff && slideDiff.hasChanges) {
+			const fullyCleared = this.isSlideDiffLogicallyClean(slideDiff);
+			const partialCount = slideDiff.sessionValidatedUnitIds?.size || 0;
+			if (fullyCleared) {
+				slideDiff.hasChanges = false;
+				slideDiff.validatedByComment = false;
+				slideDiff.diffMarkdown = slideDiff.rawNewMarkdown;
+				slideDiff.rawOldMarkdown = slideDiff.rawNewMarkdown;
+				slideDiff.addedCount = 0;
+				slideDiff.removedCount = 0;
+				slideDiff.unreadUnitIds = [];
+				slideDiff.sessionValidatedUnitIds = undefined;
+				if (prevNode.isVirtualDeleted) {
+					ctx.deletedSections = ctx.deletedSections.filter((d) => d.id !== prevNode.id);
+					this.removeVirtualDeletedNode(prevNode);
+				}
+				anyMutation = true;
+			} else if (partialCount > 0) {
+				const freshEntry = this.baselinesStore.getNoteEntry(this.activeSourcePath);
+				const mergedSeen = new Set<string>(freshEntry?.seenDiffUnits?.[slideDiff.slideKey] || []);
+				for (const uid of slideDiff.sessionValidatedUnitIds!) {
+					mergedSeen.add(uid);
+				}
+				if (prevNode.isVirtualDeleted) {
+					const recomputed = diffDeletedSlideMarkdown(
+						slideDiff.rawOldMarkdown || "",
+						prevNode.level,
+						prevNode.title,
+						mergedSeen
+					);
+					slideDiff.diffMarkdown = recomputed.diffMarkdown;
+					slideDiff.removedCount = recomputed.removedCount;
+					slideDiff.unreadUnitIds = recomputed.unreadUnitIds;
+					slideDiff.hasChanges = recomputed.unreadUnitIds.length > 0;
+					slideDiff.sessionValidatedUnitIds = undefined;
+					prevNode.contentMarkdown = recomputed.diffMarkdown;
+				} else {
+					const recomputed = diffSingleSlideMarkdown(
+						slideDiff.rawOldMarkdown,
+						slideDiff.rawNewMarkdown,
+						this.settings.blockDiffThreshold,
+						mergedSeen
+					);
+					slideDiff.diffMarkdown = recomputed.diffMarkdown;
+					slideDiff.addedCount = recomputed.addedCount;
+					slideDiff.removedCount = recomputed.removedCount;
+					slideDiff.unreadUnitIds = recomputed.unreadUnitIds;
+					slideDiff.hasChanges = recomputed.hasChanges;
+					slideDiff.sessionValidatedUnitIds = undefined;
+				}
+				anyMutation = true;
+			}
+		}
+
+		if (anyMutation) {
+			this.recomputeDescendantDirtyNodeIds(ctx);
+			if (ctx.totalDirtySlides === 0 && ctx.deletedSections.length === 0) {
+				this.activeDiffContext = null;
+				this.diffEnabled = false;
+			}
 		}
 	}
 
@@ -1017,6 +1120,7 @@ export default class SlideFlowPlugin extends Plugin {
 		}
 
 		const seen = freshEntry.seenSlides || {};
+		const seenUnitsByKey = freshEntry.seenDiffUnits || {};
 		const newlyClearedKeys = new Set<string>();
 		const clearedDeletedIds = new Set<string>();
 
@@ -1031,12 +1135,54 @@ export default class SlideFlowPlugin extends Plugin {
 					info.rawOldMarkdown = info.rawNewMarkdown;
 					info.addedCount = 0;
 					info.removedCount = 0;
+					info.unreadUnitIds = [];
+					info.sessionValidatedUnitIds = undefined;
 					newlyClearedKeys.add(info.slideKey);
 					if (n.isVirtualDeleted) {
 						clearedDeletedIds.add(n.id);
 						const res = this.removeVirtualDeletedNode(n);
 						if (this.currentNode?.id === n.id && res.nextNode) {
 							this.currentNode = res.nextNode;
+						}
+					}
+				} else if (seenUnitsByKey[info.slideKey]?.length) {
+					const seenSet = new Set<string>(seenUnitsByKey[info.slideKey]);
+					if (n.isVirtualDeleted) {
+						const recomputed = diffDeletedSlideMarkdown(
+							info.rawOldMarkdown || "",
+							n.level,
+							n.title,
+							seenSet
+						);
+						info.diffMarkdown = recomputed.diffMarkdown;
+						info.removedCount = recomputed.removedCount;
+						info.unreadUnitIds = recomputed.unreadUnitIds;
+						info.hasChanges = recomputed.unreadUnitIds.length > 0;
+						info.sessionValidatedUnitIds = undefined;
+						n.contentMarkdown = recomputed.diffMarkdown;
+						if (!info.hasChanges) {
+							newlyClearedKeys.add(info.slideKey);
+							clearedDeletedIds.add(n.id);
+							const res = this.removeVirtualDeletedNode(n);
+							if (this.currentNode?.id === n.id && res.nextNode) {
+								this.currentNode = res.nextNode;
+							}
+						}
+					} else {
+						const recomputed = diffSingleSlideMarkdown(
+							info.rawOldMarkdown,
+							info.rawNewMarkdown,
+							this.settings.blockDiffThreshold,
+							seenSet
+						);
+						info.diffMarkdown = recomputed.diffMarkdown;
+						info.addedCount = recomputed.addedCount;
+						info.removedCount = recomputed.removedCount;
+						info.unreadUnitIds = recomputed.unreadUnitIds;
+						info.hasChanges = recomputed.hasChanges;
+						info.sessionValidatedUnitIds = undefined;
+						if (!info.hasChanges) {
+							newlyClearedKeys.add(info.slideKey);
 						}
 					}
 				}
@@ -1086,11 +1232,11 @@ export default class SlideFlowPlugin extends Plugin {
 		if (!this.activeDiffContext) return false;
 		if (node.isVirtualDeleted) {
 			const info = this.activeDiffContext.slideDiffs.get(node.id);
-			return Boolean(info?.hasChanges && !info.validatedByComment);
+			return Boolean(info && !this.isSlideDiffLogicallyClean(info));
 		}
 		const info = this.activeDiffContext.slideDiffs.get(node.id);
-		const hasOwnUnread = Boolean(info?.hasChanges && !info.validatedByComment);
-		const inlineDels = this.activeDiffContext.inlineDeletedByParentId.get(node.id) || [];
+		const hasOwnUnread = Boolean(info && !this.isSlideDiffLogicallyClean(info));
+		const inlineDels = this.getUnreadInlineDels(node.id);
 
 		if (hasOwnUnread && info) {
 			return info.addedCount === 0 && info.removedCount > 0;
@@ -1800,6 +1946,191 @@ export default class SlideFlowPlugin extends Plugin {
 		return collected;
 	}
 
+	private extractDiffUnitIdsFromBlock(blockEl: HTMLElement, contentEl: HTMLElement): string[] {
+		const ids = new Set<string>();
+		const direct = blockEl.getAttribute("data-sf-diff-unit");
+		if (direct) ids.add(direct);
+
+		const ancestor = blockEl.closest<HTMLElement>("[data-sf-diff-unit]");
+		if (ancestor && contentEl.contains(ancestor)) {
+			const ancId = ancestor.getAttribute("data-sf-diff-unit");
+			if (ancId) ids.add(ancId);
+		}
+
+		const isListItem = blockEl.tagName.toLowerCase() === "li";
+		const tagged = blockEl.querySelectorAll<HTMLElement>("[data-sf-diff-unit]");
+		tagged.forEach((el) => {
+			if (isListItem && el.closest("li") !== blockEl) {
+				return;
+			}
+			const closedDetails = el.closest("details");
+			if (closedDetails && !closedDetails.open && !el.closest("summary")) {
+				return;
+			}
+			const uid = el.getAttribute("data-sf-diff-unit");
+			if (uid) ids.add(uid);
+		});
+
+		return Array.from(ids);
+	}
+
+	/**
+	 * Automatically marks each diff paragraph / block / deleted child heading as read individually
+	 * as Henri steps through the slide with ArrowUp / ArrowDown:
+	 * - Persists each consulted unit immediately in `_agents/unread_baselines.json` (`seenDiffUnits`,
+	 *   promoting to `seenSlides` and purging the note once all dirty units/slides are read).
+	 * - Keeps the currently focused block's diff vivid while Henri reads it (so he can still read,
+	 *   highlight `H`, or comment `C`/`V`), then smoothly softens previously consulted blocks
+	 *   (`.slideflow-diff-unit-read`) as soon as focus steps onward (zero layout jump!).
+	 */
+	private async handleReadingFocusStepped(
+		focusedBlockEl: HTMLElement,
+		previousBlockEl: HTMLElement | null
+	): Promise<void> {
+		if (!this.diffEnabled || !this.activeDiffContext || !this.currentNode || !this.activeModal) {
+			return;
+		}
+		const ctx = this.activeDiffContext;
+		const node = this.currentNode;
+		const contentEl = this.activeModal.getContentElement();
+		if (!contentEl || !contentEl.contains(focusedBlockEl)) return;
+
+		const slideDiff = ctx.slideDiffs.get(node.id);
+
+		// 1. Visually soften any already-consulted diff units on the block we just stepped away from
+		//    (or on the focused block itself if pressing ArrowDown/ArrowUp again at slide boundary).
+		if (previousBlockEl && contentEl.contains(previousBlockEl)) {
+			if (slideDiff?.sessionValidatedUnitIds && slideDiff.sessionValidatedUnitIds.size > 0) {
+				const prevUnits = this.extractDiffUnitIdsFromBlock(previousBlockEl, contentEl).filter(
+					(id) => slideDiff.sessionValidatedUnitIds!.has(id)
+				);
+				if (prevUnits.length > 0) {
+					this.activeModal.markDiffUnitsVisualRead(prevUnits);
+				}
+			}
+			const prevInlineDelId = previousBlockEl.getAttribute("data-inline-del-id");
+			if (prevInlineDelId && this.sessionValidatedInlineDelIds.has(prevInlineDelId)) {
+				this.activeModal.markChildHeadingVisualRead("data-inline-del-id", prevInlineDelId);
+			}
+			const prevChildNodeId = previousBlockEl.getAttribute("data-node-id");
+			if (prevChildNodeId && this.sessionValidatedSkippedChildIds.has(prevChildNodeId)) {
+				this.activeModal.markChildHeadingVisualRead("data-node-id", prevChildNodeId);
+			}
+		}
+
+		// 2. Mark individual diff units inside the newly focused block as read
+		let uiDirtyChanged = false;
+
+		if (slideDiff && slideDiff.hasChanges && !this.isSlideDiffLogicallyClean(slideDiff)) {
+			const blockUnitIds = this.extractDiffUnitIdsFromBlock(focusedBlockEl, contentEl);
+			if (blockUnitIds.length > 0) {
+				if (!slideDiff.sessionValidatedUnitIds) {
+					slideDiff.sessionValidatedUnitIds = new Set<string>();
+				}
+				const newlyValidated = blockUnitIds.filter(
+					(id) => !slideDiff.sessionValidatedUnitIds!.has(id)
+				);
+				if (newlyValidated.length > 0) {
+					for (const uid of newlyValidated) {
+						slideDiff.sessionValidatedUnitIds.add(uid);
+					}
+					const allUnits = slideDiff.unreadUnitIds || [];
+					const slideCompleted =
+						allUnits.length > 0 &&
+						allUnits.every((id) => slideDiff.sessionValidatedUnitIds!.has(id));
+
+					if (slideCompleted) {
+						ctx.dirtySlideKeys = ctx.dirtySlideKeys.filter((k) => k !== slideDiff.slideKey);
+						ctx.totalDirtySlides = ctx.dirtySlideKeys.length;
+						this.recomputeDescendantDirtyNodeIds(ctx);
+						uiDirtyChanged = true;
+					}
+
+					const markRes = await this.baselinesStore.markDiffUnitsSeen(
+						this.activeSourcePath,
+						slideDiff.slideKey,
+						newlyValidated,
+						{
+							slideCompleted,
+							slideOwnMarkdown: node.isVirtualDeleted ? "" : slideDiff.rawNewMarkdown,
+							slideHash: slideDiff.currentHash,
+							allDirtySlideKeys: ctx.dirtySlideKeys,
+							currentHashesByKey: ctx.currentHashesByKey,
+						}
+					);
+					if (this.activeIsPdf && markRes.purgedNote) {
+						await this.syncValidatedPdfCacheStateIfClean();
+					}
+				}
+			}
+		}
+
+		// 3. Individual validation of an inline deleted title-only child heading on this slide
+		const inlineDelId = focusedBlockEl.getAttribute("data-inline-del-id");
+		if (inlineDelId && !this.sessionValidatedInlineDelIds.has(inlineDelId)) {
+			const inlineDels = ctx.inlineDeletedByParentId.get(node.id) || [];
+			const delItem = inlineDels.find((d) => d.id === inlineDelId);
+			if (delItem) {
+				this.sessionValidatedInlineDelIds.add(inlineDelId);
+				ctx.dirtySlideKeys = ctx.dirtySlideKeys.filter((k) => k !== delItem.slideKey);
+				ctx.totalDirtySlides = ctx.dirtySlideKeys.length;
+				this.recomputeDescendantDirtyNodeIds(ctx);
+				uiDirtyChanged = true;
+
+				const markRes = await this.baselinesStore.markSlidesSeen(
+					this.activeSourcePath,
+					[{ slideKey: delItem.slideKey, text: "" }],
+					ctx.dirtySlideKeys,
+					ctx.currentHashesByKey,
+					null
+				);
+				if (this.activeIsPdf && markRes.purgedNote) {
+					await this.syncValidatedPdfCacheStateIfClean();
+				}
+			}
+		}
+
+		// 4. Individual validation of a skipped empty child heading rendered inside this parent slide
+		const childNodeId = focusedBlockEl.getAttribute("data-node-id");
+		if (
+			childNodeId &&
+			focusedBlockEl.classList.contains("dynamic-slides-child-heading") &&
+			!focusedBlockEl.classList.contains("is-deleted-child-heading") &&
+			!this.sessionValidatedSkippedChildIds.has(childNodeId)
+		) {
+			const childNode = node.children.find((c) => c.id === childNodeId);
+			if (childNode && this.isSkippedEmptySlide(childNode)) {
+				const chInfo = ctx.slideDiffs.get(childNode.id);
+				if (chInfo && !this.isSlideDiffLogicallyClean(chInfo)) {
+					this.sessionValidatedSkippedChildIds.add(childNodeId);
+					chInfo.validatedByComment = true;
+					ctx.dirtySlideKeys = ctx.dirtySlideKeys.filter((k) => k !== chInfo.slideKey);
+					ctx.totalDirtySlides = ctx.dirtySlideKeys.length;
+					this.recomputeDescendantDirtyNodeIds(ctx);
+					uiDirtyChanged = true;
+
+					const markRes = await this.baselinesStore.markSlidesSeen(
+						this.activeSourcePath,
+						[{ slideKey: chInfo.slideKey, text: chInfo.rawNewMarkdown }],
+						ctx.dirtySlideKeys,
+						ctx.currentHashesByKey,
+						null
+					);
+					if (this.activeIsPdf && markRes.purgedNote) {
+						await this.syncValidatedPdfCacheStateIfClean();
+					}
+				}
+			}
+		}
+
+		if (uiDirtyChanged) {
+			this.updateCockpitUI();
+			if (this.tocComp && this.currentNode) {
+				this.tocComp.update(this.currentNode, this.flatNodes, this.buildTOCVisualMeta());
+			}
+		}
+	}
+
 	private async markCurrentSlideDiffRead(
 		clearVisuallyNow: boolean
 	): Promise<"validated" | "jumped_deleted_child" | "none"> {
@@ -1812,7 +2143,7 @@ export default class SlideFlowPlugin extends Plugin {
 		const itemsToMark: Array<{ slideKey: string; text: string }> = [];
 
 		const shouldMarkSlide = Boolean(
-			slideDiff && slideDiff.hasChanges && (clearVisuallyNow || !slideDiff.validatedByComment)
+			slideDiff && slideDiff.hasChanges && (clearVisuallyNow || !this.isSlideDiffLogicallyClean(slideDiff))
 		);
 		if (shouldMarkSlide && slideDiff) {
 			itemsToMark.push({
@@ -2295,6 +2626,12 @@ export default class SlideFlowPlugin extends Plugin {
 			if (!this.activeModal?.getHoveredBlockElement()) {
 				this.slideCommentsRail?.setHoveredBlock(blockEl);
 			}
+		};
+		this.activeModal.onReadingFocusSteppedCallback = (
+			focusedBlockEl: HTMLElement,
+			previousBlockEl: HTMLElement | null
+		) => {
+			void this.handleReadingFocusStepped(focusedBlockEl, previousBlockEl);
 		};
 
 		const overlayEl = this.activeModal.getOverlayElement();
@@ -2899,8 +3236,15 @@ export default class SlideFlowPlugin extends Plugin {
 		const prevDiffEnabled = this.diffEnabled;
 		const prevSlideDiff = this.activeDiffContext?.slideDiffs.get(prevNode.id) ?? null;
 		const prevBaselineMarkdown = this.activeDiffContext?.baselineMarkdown ?? null;
+		const prevSessionValidatedUnits = prevSlideDiff?.sessionValidatedUnitIds
+			? new Set(prevSlideDiff.sessionValidatedUnitIds)
+			: null;
 		const keepCommentValidatedVisualDiff = Boolean(
-			prevSlideDiff && prevSlideDiff.hasChanges && prevSlideDiff.validatedByComment
+			prevSlideDiff &&
+				prevSlideDiff.hasChanges &&
+				(prevSlideDiff.validatedByComment ||
+					this.isSlideDiffLogicallyClean(prevSlideDiff) ||
+					(prevSessionValidatedUnits && prevSessionValidatedUnits.size > 0))
 		);
 
 		this.activeLoadedMarkdown = result.updatedMarkdown;
@@ -2935,7 +3279,8 @@ export default class SlideFlowPlugin extends Plugin {
 		// make the current slide's rendered diffs vanish immediately when pressing `H`.
 		if (keepCommentValidatedVisualDiff && prevSlideDiff && nextNode) {
 			const existingNextInfo = nextDiffCtx?.slideDiffs.get(nextNode.id);
-			if (!existingNextInfo || !existingNextInfo.hasChanges) {
+			const hasSessionUnits = Boolean(prevSessionValidatedUnits && prevSessionValidatedUnits.size > 0);
+			if (!existingNextInfo || !existingNextInfo.hasChanges || hasSessionUnits) {
 				const updatedOldMd =
 					prevSlideDiff.rawOldMarkdown !== null
 						? applyLineReplacementsToText(
@@ -2944,22 +3289,34 @@ export default class SlideFlowPlugin extends Plugin {
 							).text
 						: null;
 				const updatedNewMd = nextNode.rawOwnMarkdown.replace(/\r\n/g, "\n").trim();
+				const diskUnits =
+					this.baselinesStore.getNoteEntry(abstractFile.path)?.seenDiffUnits?.[
+						prevSlideDiff.slideKey
+					] || [];
+				const preSessionSeen = new Set<string>(
+					diskUnits.filter((u) => !prevSessionValidatedUnits?.has(u))
+				);
 				const recomputed = diffSingleSlideMarkdown(
 					updatedOldMd,
 					updatedNewMd,
-					this.settings.blockDiffThreshold
+					this.settings.blockDiffThreshold,
+					preSessionSeen.size > 0 ? preSessionSeen : undefined
 				);
 				if (recomputed.hasChanges) {
 					const preservedInfo: SlideDiffInfo = {
 						slideKey: prevSlideDiff.slideKey,
 						hasChanges: true,
-						validatedByComment: true,
+						validatedByComment: Boolean(prevSlideDiff.validatedByComment),
 						diffMarkdown: recomputed.diffMarkdown,
 						rawNewMarkdown: updatedNewMd,
 						rawOldMarkdown: updatedOldMd,
 						addedCount: recomputed.addedCount,
 						removedCount: recomputed.removedCount,
 						currentHash: hashText(updatedNewMd),
+						unreadUnitIds: recomputed.unreadUnitIds,
+						sessionValidatedUnitIds: prevSessionValidatedUnits
+							? new Set(prevSessionValidatedUnits)
+							: undefined,
 					};
 					if (!nextDiffCtx) {
 						const slideDiffs = new Map<string, SlideDiffInfo>();
@@ -2996,6 +3353,22 @@ export default class SlideFlowPlugin extends Plugin {
 				this.activeSourcePath,
 				this.buildSlideRenderDecoration(this.currentNode)
 			);
+			const refreshedInfo = this.activeDiffContext?.slideDiffs.get(this.currentNode.id);
+			if (refreshedInfo?.sessionValidatedUnitIds && refreshedInfo.sessionValidatedUnitIds.size > 0) {
+				const focusedBlock = this.activeModal.getReadingFocusBlockElement();
+				const contentEl = this.activeModal.getContentElement();
+				const focusedIds = new Set<string>(
+					focusedBlock && contentEl
+						? this.extractDiffUnitIdsFromBlock(focusedBlock, contentEl)
+						: []
+				);
+				const readNotFocused = Array.from(refreshedInfo.sessionValidatedUnitIds).filter(
+					(uid) => !focusedIds.has(uid)
+				);
+				if (readNotFocused.length > 0) {
+					this.activeModal.markDiffUnitsVisualRead(readNotFocused);
+				}
+			}
 			this.updateSlideCounter();
 			this.refreshAllActiveUI();
 		}
@@ -3588,6 +3961,42 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	private handleSlideStartOrPrev() {
+		void this.handleSlideStartOrPrevAsync();
+	}
+
+	private async handleSlideStartOrPrevAsync(): Promise<void> {
+		const seq = ++this.diffJumpSeq;
+		const dirtyIds = this.getDirtyNodeIdSet();
+		const n = this.flatNodes.length;
+
+		// If an earlier slide in the note contains an unread diff, jump straight to the nearest
+		// previous diff slide and scroll to its first unread diff (symmetric to Ctrl+→).
+		if (this.activeDiffContext && dirtyIds.size > 0 && n > 0) {
+			const currIdx = this.flatNodes.findIndex((node) => node.id === this.currentNode?.id);
+			const searchStartIdx =
+				currIdx >= 0
+					? currIdx - 1
+					: Math.min(n - 1, (this.currentNode?.flatIndex ?? n) - 1);
+			const minIdx = n > 1 ? 1 : 0;
+
+			for (let idx = searchStartIdx; idx >= minIdx; idx--) {
+				const cand = this.flatNodes[idx];
+				if (!dirtyIds.has(cand.id)) continue;
+
+				const target = this.resolveNavigableTarget(cand) || cand;
+				if (target.id === this.currentNode?.id) continue;
+
+				if (!this.diffEnabled) {
+					this.diffEnabled = true;
+				}
+				await this.goToNode(target, "jump", "start");
+				if (seq === this.diffJumpSeq && this.activeModal && this.currentNode?.id === target.id) {
+					await this.activeModal.scrollToFirstDiff({ onlyIfOffscreen: false });
+				}
+				return;
+			}
+		}
+
 		if (!this.activeModal) {
 			this.prevSlide("start");
 			return;
@@ -4936,7 +5345,7 @@ export default class SlideFlowPlugin extends Plugin {
 				: this.activeSourcePath.split("/").pop()?.replace(/\.(md|pdf)$/i, "") || "Main note";
 
 		if (this.currentNode && this.rootNode) {
-			this.finalizeCommentValidatedNode(this.currentNode);
+			this.finalizeSessionValidatedNode(this.currentNode);
 			this.documentStack.push({
 				filePath: this.activeSourcePath,
 				fileTitle: activeFileBasename,
@@ -5114,7 +5523,7 @@ export default class SlideFlowPlugin extends Plugin {
 			}
 
 			if (this.currentNode && this.rootNode) {
-				this.finalizeCommentValidatedNode(this.currentNode);
+				this.finalizeSessionValidatedNode(this.currentNode);
 				this.documentStack.push({
 					filePath: this.activeSourcePath,
 					fileTitle: activeFileBasename,
@@ -5342,7 +5751,7 @@ export default class SlideFlowPlugin extends Plugin {
 		const prevNode = this.currentNode;
 		const direction = overrideDirection ?? computeDirection(prevNode, node);
 		if (prevNode && prevNode.id !== node.id) {
-			this.finalizeCommentValidatedNode(prevNode);
+			this.finalizeSessionValidatedNode(prevNode);
 		}
 		this.currentNode = node;
 		if (this.activeModal && this.currentNode) {
@@ -5426,6 +5835,8 @@ export default class SlideFlowPlugin extends Plugin {
 	}
 
 	private closePresentation() {
+		this.sessionValidatedInlineDelIds.clear();
+		this.sessionValidatedSkippedChildIds.clear();
 		if (this.exitConfirmModal) {
 			this.exitConfirmModal.close();
 			this.exitConfirmModal = null;

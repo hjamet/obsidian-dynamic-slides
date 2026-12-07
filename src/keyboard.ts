@@ -186,7 +186,7 @@ export class KeyboardNavigator {
 
 		// Ctrl+Arrow / Cmd+Arrow:
 		// - Ctrl+Right / Ctrl+Down -> Jump to next unvalidated diff slide & scroll to its first diff (or next slide if no diffs remain)
-		// - Ctrl+Left              -> Return to start of current slide, or start of previous slide if already at start
+		// - Ctrl+Left              -> If an earlier slide has an unread diff, jump to it & scroll to its diff; else return to start of current slide (or previous slide)
 		// - Ctrl+Up                -> Jump to previous unvalidated diff slide & scroll to its first diff
 		if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && !evt.shiftKey) {
 			if (

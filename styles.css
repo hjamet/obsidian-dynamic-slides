@@ -417,6 +417,32 @@ body.is-dynamic-slides-active {
 	background-color: var(--interactive-accent);
 	color: var(--text-on-accent);
 	font-weight: 600;
+	align-items: flex-start;
+	white-space: normal;
+	overflow: visible;
+	text-overflow: clip;
+}
+
+.dynamic-slides-toc-item.is-active .dynamic-slides-toc-fold-icon {
+	margin-top: 0.25em;
+}
+
+.dynamic-slides-toc-item.is-active .dynamic-slides-toc-title {
+	white-space: normal;
+	overflow: visible;
+	text-overflow: clip;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+	min-width: 0;
+	line-height: 1.35;
+}
+
+.dynamic-slides-toc-item.is-active .slideflow-toc-diff-dot {
+	margin-top: 0.42em;
+}
+
+.dynamic-slides-toc-item.is-active .slideflow-toc-comment-badge {
+	margin-top: 0.12em;
 }
 
 .dynamic-slides-toc-fold-icon {
@@ -2186,6 +2212,15 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 }
 
 /* Surgical Inline & Block Diffs */
+.dynamic-slides-content ins.dv-ins,
+.dynamic-slides-content del.dv-del,
+.dynamic-slides-content .dv-block-ins,
+.dynamic-slides-content .dv-block-del,
+.dynamic-slides-content pre.dv-pre-ins,
+.dynamic-slides-content pre.dv-pre-del {
+	transition: background-color 0.22s ease, color 0.22s ease, border-color 0.22s ease, opacity 0.22s ease;
+}
+
 .dynamic-slides-content ins.dv-ins {
 	background-color: var(--sf-diff-ins-bg);
 	color: var(--sf-diff-ins-fg);
@@ -2228,6 +2263,26 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 .dynamic-slides-content .dv-block-del p,
 .dynamic-slides-content .dv-block-del li {
 	text-decoration: line-through;
+}
+
+/* SlideFlow v2.27.0 — Individually read/validated diff unit via ArrowUp / ArrowDown */
+.dynamic-slides-content ins.dv-ins.slideflow-diff-unit-read,
+.dynamic-slides-content .dv-block-ins.slideflow-diff-unit-read,
+.dynamic-slides-content pre.dv-pre-ins.slideflow-diff-unit-read {
+	background-color: transparent !important;
+	color: inherit !important;
+	border-left-color: transparent !important;
+}
+
+.dynamic-slides-content del.dv-del.slideflow-diff-unit-read,
+.dynamic-slides-content .dv-block-del.slideflow-diff-unit-read,
+.dynamic-slides-content pre.dv-pre-del.slideflow-diff-unit-read,
+.dynamic-slides-content .dynamic-slides-child-heading.slideflow-diff-unit-read,
+.dynamic-slides-content .dynamic-slides-child-heading.slideflow-diff-unit-read del.dv-del {
+	background-color: transparent !important;
+	color: var(--text-faint) !important;
+	border-left-color: transparent !important;
+	opacity: 0.35;
 }
 
 .dynamic-slides-content ins.dv-ins img:where(:not(.emoji):not(.svg-icon)) {

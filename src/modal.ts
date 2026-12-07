@@ -177,6 +177,10 @@ export class PresentationModal extends Component {
 	public onMediaZoomClosedCallback?: () => void;
 	public onHoveredBlockChangeCallback?: (blockEl: HTMLElement | null) => void;
 	public onReadingFocusChangeCallback?: (blockEl: HTMLElement | null) => void;
+	public onReadingFocusSteppedCallback?: (
+		focusedBlockEl: HTMLElement,
+		previousBlockEl: HTMLElement | null
+	) => void;
 	private transitionDuration: number;
 	private scrollDurationMs: number = 1000;
 	private tocComp: TOCComponent | null = null;
@@ -908,6 +912,7 @@ export class PresentationModal extends Component {
 			document.activeElement.blur();
 		}
 
+		const prevBlockEl = this.readingFocusActive ? this.getReadingFocusBlockElement() : null;
 		let targetIdx: number;
 		if (!this.readingFocusActive) {
 			this.readingFocusActive = true;
@@ -930,7 +935,32 @@ export class PresentationModal extends Component {
 		}
 
 		this.readingFocusIndex = targetIdx;
-		this.setReadingFocusBlock(blocks[targetIdx], true);
+		const targetBlock = blocks[targetIdx];
+		this.setReadingFocusBlock(targetBlock, true);
+		this.onReadingFocusSteppedCallback?.(targetBlock, prevBlockEl);
+	}
+
+	public markDiffUnitsVisualRead(unitIds: Iterable<string>): void {
+		if (!this.contentEl || !this.contentEl.isConnected) return;
+		const idSet = new Set<string>(unitIds);
+		if (idSet.size === 0) return;
+		const tagged = this.contentEl.querySelectorAll<HTMLElement>("[data-sf-diff-unit]");
+		tagged.forEach((el) => {
+			const uid = el.getAttribute("data-sf-diff-unit");
+			if (uid && idSet.has(uid)) {
+				el.addClass("slideflow-diff-unit-read");
+			}
+		});
+	}
+
+	public markChildHeadingVisualRead(attrName: string, attrValue: string): void {
+		if (!this.contentEl || !this.contentEl.isConnected || !attrValue) return;
+		const headings = this.contentEl.querySelectorAll<HTMLElement>(".dynamic-slides-child-heading");
+		headings.forEach((el) => {
+			if (el.getAttribute(attrName) === attrValue) {
+				el.addClass("slideflow-diff-unit-read");
+			}
+		});
 	}
 
 	private restoreReadingFocusAfterRender(
@@ -1564,7 +1594,19 @@ export class PresentationModal extends Component {
 
 		if (!this.contentEl || !this.contentEl.isConnected) return false;
 
+		const findFirstUnread = (selector: string): HTMLElement | null => {
+			const candidates = Array.from(this.contentEl.querySelectorAll<HTMLElement>(selector));
+			return (
+				candidates.find(
+					(el) =>
+						!el.classList.contains("slideflow-diff-unit-read") &&
+						!el.closest(".slideflow-diff-unit-read")
+				) ?? null
+			);
+		};
 		const diffEl =
+			findFirstUnread(PRIMARY_DIFF_SELECTOR) ??
+			findFirstUnread(FALLBACK_DIFF_SELECTOR) ??
 			this.contentEl.querySelector<HTMLElement>(PRIMARY_DIFF_SELECTOR) ??
 			this.contentEl.querySelector<HTMLElement>(FALLBACK_DIFF_SELECTOR);
 		if (!diffEl) return false;
