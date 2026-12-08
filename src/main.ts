@@ -126,6 +126,17 @@ import {
 	PdfConversionResult,
 	PdfSlideCache,
 } from "./pdfSlideCache";
+import { ObsidianSyncGate } from "./obsidianSyncGate";
+import { ensureScriptWatcherCliScript } from "./scriptWatcherCliScript";
+import {
+	DEFAULT_SCRIPT_WATCHER_POLL_MIN,
+	DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
+	DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC,
+	ScriptWatcherActiveRun,
+	ScriptWatcherEngine,
+	ScriptWatcherLaunchInput,
+	ScriptWatcherLaunchResult,
+} from "./scriptWatcherEngine";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -145,6 +156,10 @@ export interface SlideFlowSettings {
 	dreamInboxFolderId: string; // Cached Drive folder ID (auto-resolved if empty)
 	dreamInboxPollIntervalSec: number; // Polling interval in seconds (default 20)
 	dreamInboxArchiveDir: string; // Off-vault UTF-8 archive directory
+	scriptWatchersAutoStart: boolean; // Start agnostic per-project script wake-up engine with Obsidian
+	scriptWatchersPollIntervalMin: number; // Check interval in minutes (default 5)
+	scriptWatchersTimeoutSec: number; // Default per-script timeout in seconds (default 60)
+	scriptWatchersDefaultSafetyHours: number; // Default safety wake horizon in hours (default 24)
 	whisperModel: string;
 	whisperLanguage: string;
 }
@@ -187,6 +202,10 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	dreamInboxFolderId: "",
 	dreamInboxPollIntervalSec: 20,
 	dreamInboxArchiveDir: "",
+	scriptWatchersAutoStart: true,
+	scriptWatchersPollIntervalMin: DEFAULT_SCRIPT_WATCHER_POLL_MIN,
+	scriptWatchersTimeoutSec: DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC,
+	scriptWatchersDefaultSafetyHours: DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
 	whisperModel: "medium",
 	whisperLanguage: "fr",
 };
@@ -227,6 +246,8 @@ export default class SlideFlowPlugin extends Plugin {
 	private activeJobsTracker!: ActiveJobsTracker;
 	private agyServer!: AgyServerManager;
 	private dreamInboxWatcher!: DreamInboxWatcher;
+	private obsidianSyncGate!: ObsidianSyncGate;
+	private scriptWatcherEngine!: ScriptWatcherEngine;
 	private activeDriveOAuth: ActiveOAuthSession | null = null;
 	private quotaTracker!: QuotaTracker;
 	private knownRunningJobIds: Set<string> = new Set();
@@ -350,6 +371,37 @@ export default class SlideFlowPlugin extends Plugin {
 		} catch (err) {
 			console.warn("[SlideFlow] Failed materializing pdf_to_markdown.py on load:", err);
 		}
+		try {
+			ensureScriptWatcherCliScript(
+				this.getPluginDirAbsPath(),
+				this.reviewStore.getVaultBasePath()
+			);
+		} catch (err) {
+			console.warn("[SlideFlow] Failed materializing slideflow_watcher_cli.py on load:", err);
+		}
+
+		this.obsidianSyncGate = new ObsidianSyncGate(this.app);
+		this.scriptWatcherEngine = new ScriptWatcherEngine(this.app, this.obsidianSyncGate, {
+			getConfig: () => ({
+				autoStart: this.settings.scriptWatchersAutoStart,
+				pollIntervalMin:
+					this.settings.scriptWatchersPollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN,
+				defaultTimeoutSec:
+					this.settings.scriptWatchersTimeoutSec || DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC,
+				defaultSafetyHours:
+					this.settings.scriptWatchersDefaultSafetyHours ||
+					DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
+			}),
+			getVaultBasePath: () => this.reviewStore.getVaultBasePath(),
+			getCliScriptPath: () =>
+				ensureScriptWatcherCliScript(
+					this.getPluginDirAbsPath(),
+					this.reviewStore.getVaultBasePath()
+				),
+			isLocalRunAlive: (activeRun) => this.isLocalScriptWatcherRunAlive(activeRun),
+			launchWatcherAgent: (input) => this.launchScriptWatcherAgent(input),
+			onNotify: (msg, ms) => new Notice(msg, ms ?? 6000),
+		});
 
 		this.quotaTracker = new QuotaTracker(() => this.settings.directCliCommand);
 		this.unsubJobsForQuotas = this.activeJobsTracker.subscribe((jobs) => {
@@ -381,6 +433,7 @@ export default class SlideFlowPlugin extends Plugin {
 					getConversationUrl: (convId, projId, overrideInst) =>
 						this.agyServer.getConversationUrl(convId, projId, overrideInst),
 					getWatcherSnapshot: () => this.dreamInboxWatcher.getSnapshot(),
+					getScriptWatchersSnapshot: () => this.scriptWatcherEngine.getSnapshot(),
 					getQuotaSnapshot: () => this.quotaTracker.getSnapshot(),
 					getJobs: () => this.activeJobsTracker.getCachedJobs(),
 					getFailedBatches: () => this.reviewStore.getFailedBatches(),
@@ -396,12 +449,24 @@ export default class SlideFlowPlugin extends Plugin {
 					onRestartWatcher: () => this.dreamInboxWatcher.restart(),
 					onPollWatcherNow: () => this.dreamInboxWatcher.pollNow(true),
 					onOpenWatcherSettings: () => this.openPluginSettings(),
+					onStartScriptWatchers: () => this.scriptWatcherEngine.start(),
+					onPauseScriptWatchers: () => this.scriptWatcherEngine.pause(),
+					onResumeScriptWatchers: () => this.scriptWatcherEngine.resume(),
+					onStopScriptWatchers: () => this.scriptWatcherEngine.stop(),
+					onCheckScriptWatchersNow: () => this.scriptWatcherEngine.checkAllNow(true),
+					onRunSingleScriptWatcher: (key) =>
+						this.scriptWatcherEngine.runSingleWatcherNow(key),
+					onToggleSingleScriptWatcher: (key) =>
+						this.scriptWatcherEngine.toggleWatcherEnabled(key),
+					onRemoveSingleScriptWatcher: (key) =>
+						this.scriptWatcherEngine.removeWatcher(key),
 					onRefreshAll: async () => {
 						await this.agyServer.ensureConnected();
 						await this.reviewStore.loadFromDisk();
 						await this.activeJobsTracker.refreshAndSync();
 						await this.reconcileOrphanWipBatches();
 						await this.activeJobsTracker.refreshAndSync();
+						await this.scriptWatcherEngine.refreshWatchersFromDisk();
 						void this.quotaTracker.refresh();
 						this.refreshAgySidebarViews();
 					},
@@ -416,6 +481,8 @@ export default class SlideFlowPlugin extends Plugin {
 					onRemoveHistoryJob: (jobId) => this.activeJobsTracker.removeJob(jobId),
 					subscribeServer: (fn) => this.agyServer.subscribe(() => fn()),
 					subscribeWatcher: (fn) => this.dreamInboxWatcher.subscribe(() => fn()),
+					subscribeScriptWatchers: (fn) =>
+						this.scriptWatcherEngine.subscribe(() => fn()),
 					subscribeJobs: (fn) => this.activeJobsTracker.subscribe(() => fn()),
 					subscribeQuotas: (fn) => this.quotaTracker.subscribe(() => fn()),
 				})
@@ -435,6 +502,11 @@ export default class SlideFlowPlugin extends Plugin {
 				this.settings.dreamInboxRefreshToken.trim()
 			) {
 				this.dreamInboxWatcher.start();
+			}
+			if (this.settings.scriptWatchersAutoStart) {
+				this.scriptWatcherEngine.start();
+			} else {
+				void this.scriptWatcherEngine.refreshWatchersFromDisk();
 			}
 			void this.quotaTracker.refresh();
 			void this.pdfSlideCache.reloadIndex().catch((err) => {
@@ -546,6 +618,32 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "check-script-watchers-now",
+			name: "Check script wake-up watchers now",
+			callback: () => {
+				void this.scriptWatcherEngine.checkAllNow(true);
+			},
+		});
+
+		this.addCommand({
+			id: "toggle-script-watchers-pause",
+			name: "Pause / Resume script wake-up watchers",
+			callback: () => {
+				const snap = this.scriptWatcherEngine.getSnapshot();
+				if (snap.status === "paused") {
+					this.scriptWatcherEngine.resume();
+					new Notice("SlideFlow : réveils scripts repris.");
+				} else if (snap.status === "stopped") {
+					this.scriptWatcherEngine.start();
+					new Notice("SlideFlow : réveils scripts démarrés.");
+				} else {
+					this.scriptWatcherEngine.pause();
+					new Notice("SlideFlow : réveils scripts mis en pause.");
+				}
+			},
+		});
+
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, abstractFile) => {
 				if (abstractFile instanceof TFile && abstractFile.extension.toLowerCase() === "pdf") {
@@ -569,6 +667,8 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeDriveOAuth?.cancel();
 		this.activeDriveOAuth = null;
 		this.dreamInboxWatcher?.dispose();
+		this.scriptWatcherEngine?.dispose();
+		this.obsidianSyncGate?.dispose();
 		this.agyServer?.stop();
 		if (this.unsubJobsForQuotas) {
 			this.unsubJobsForQuotas();
@@ -646,6 +746,19 @@ export default class SlideFlowPlugin extends Plugin {
 			this.dreamInboxWatcher.start();
 		} else {
 			this.dreamInboxWatcher.stop();
+		}
+	}
+
+	public onScriptWatchersConfigChanged(): void {
+		this.scriptWatcherEngine?.onConfigChanged();
+	}
+
+	public applyScriptWatchersAutoStartToggle(enabled: boolean): void {
+		if (!this.scriptWatcherEngine) return;
+		if (enabled) {
+			this.scriptWatcherEngine.start();
+		} else {
+			this.scriptWatcherEngine.stop();
 		}
 	}
 
@@ -1906,6 +2019,84 @@ export default class SlideFlowPlugin extends Plugin {
 						}
 						totalCompleted += 1;
 					}
+					continue;
+				}
+			} catch {
+				const ageMs = nowMs - new Date(job.startedAt).getTime();
+				if (ageMs < 30_000) continue;
+			}
+		}
+
+		// Reconcile running script_watcher Hub jobs that survived an Obsidian reload
+		for (const job of trackedJobs) {
+			if (
+				job.source !== "script_watcher" ||
+				job.status !== "running" ||
+				job.backendMode !== "hub" ||
+				!job.conversationId ||
+				this.liveOwnedJobIds.has(job.id)
+			) {
+				continue;
+			}
+			const liveHub = await this.agyServer.getLiveHub();
+			if (!liveHub) {
+				const ageMs = nowMs - new Date(job.startedAt).getTime();
+				if (ageMs < 30_000) continue;
+				const reason = "Conversation Antigravity Hub introuvable après rechargement";
+				await this.activeJobsTracker.completeJob(job.id, -1, reason);
+				if (job.watcherKey && job.watcherRunId) {
+					await this.scriptWatcherEngine.onAgentRunFinished(
+						job.watcherKey,
+						job.watcherRunId,
+						-1,
+						reason
+					);
+				}
+				continue;
+			}
+			try {
+				const conv = await getHubConversation(liveHub, job.conversationId);
+				if (
+					conv &&
+					(conv.runState === "RUN_STATE_RUNNING" ||
+						conv.runState === "RUN_STATE_CANCELLING")
+				) {
+					if (job.watcherKey && job.watcherRunId) {
+						this.scriptWatcherEngine.registerOwnedRun(job.watcherKey, job.watcherRunId);
+					}
+					this.attachHubJobMonitor(
+						job.id,
+						job.conversationId,
+						job.projectId || "",
+						liveHub,
+						"script_watcher",
+						formatJobNotesLabel(job.notes),
+						undefined,
+						job.watcherKey || undefined,
+						job.watcherRunId || undefined
+					);
+					continue;
+				}
+				if (conv && conv.runState === "RUN_STATE_IDLE") {
+					const prog = readHubConversationLiveProgress(job.conversationId);
+					const isErr = prog.terminalState === "canceled" || prog.terminalState === "error";
+					const reason = isErr
+						? prog.errorDetail || "Conversation interrompue dans Antigravity"
+						: null;
+					await this.activeJobsTracker.completeJob(job.id, isErr ? 1 : 0, reason, {
+						conversationId: job.conversationId,
+						projectId: conv.projectId || job.projectId || undefined,
+						instanceId: liveHub.instanceId || job.instanceId || undefined,
+					});
+					if (job.watcherKey && job.watcherRunId) {
+						await this.scriptWatcherEngine.onAgentRunFinished(
+							job.watcherKey,
+							job.watcherRunId,
+							isErr ? 1 : 0,
+							reason
+						);
+					}
+					if (!isErr) totalCompleted += 1;
 					continue;
 				}
 			} catch {
@@ -4463,9 +4654,11 @@ export default class SlideFlowPlugin extends Plugin {
 		conversationId: string,
 		expectedProjectId: string,
 		initialHub: AntigravityHubInfo,
-		source: "review" | "dream_inbox" = "review",
+		source: "review" | "dream_inbox" | "script_watcher" = "review",
 		jobLabel?: string,
-		orchestratorId?: string
+		orchestratorId?: string,
+		watcherKey?: string,
+		watcherRunId?: string
 	): void {
 		if (this.liveOwnedJobIds.has(jobId)) return;
 		this.liveOwnedJobIds.add(jobId);
@@ -4522,6 +4715,24 @@ export default class SlideFlowPlugin extends Plugin {
 						);
 						return;
 					}
+					if (source === "script_watcher") {
+						await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+						if (watcherKey && watcherRunId) {
+							await this.scriptWatcherEngine.onAgentRunFinished(
+								watcherKey,
+								watcherRunId,
+								0,
+								null
+							);
+						}
+						void this.quotaTracker.refresh();
+						this.refreshAllActiveUI();
+						new Notice(
+							`⏰ Réveil /one-shot terminé — ${jobLabel || watcherKey || "projet"}.`,
+							7000
+						);
+						return;
+					}
 					const purged = await this.reviewStore.purgeWipBatch(jobId);
 					await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
 					void this.quotaTracker.refresh();
@@ -4545,6 +4756,24 @@ export default class SlideFlowPlugin extends Plugin {
 						this.refreshAllActiveUI();
 						new Notice(
 							`SlideFlow Dream_Inbox : échec (${reason}). Archives locales conservées.`,
+							10000
+						);
+						return;
+					}
+					if (source === "script_watcher") {
+						await this.activeJobsTracker.completeJob(jobId, res.exitCode, reason, finalMeta);
+						if (watcherKey && watcherRunId) {
+							await this.scriptWatcherEngine.onAgentRunFinished(
+								watcherKey,
+								watcherRunId,
+								res.exitCode,
+								reason
+							);
+						}
+						void this.quotaTracker.refresh();
+						this.refreshAllActiveUI();
+						new Notice(
+							`⏰ Réveil /one-shot « ${jobLabel || watcherKey || "projet"} » échoué (${reason}).`,
 							10000
 						);
 						return;
@@ -4576,6 +4805,25 @@ export default class SlideFlowPlugin extends Plugin {
 					);
 					return;
 				}
+				if (source === "script_watcher") {
+					await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+					if (watcherKey && watcherRunId) {
+						await this.scriptWatcherEngine.onAgentRunFinished(
+							watcherKey,
+							watcherRunId,
+							-1,
+							errMsg
+						);
+					}
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					console.error("[SlideFlow ScriptWatcher Hub] Monitor failed:", err);
+					new Notice(
+						`⏰ Réveil « ${jobLabel || watcherKey || "projet"} » erreur Hub : ${errMsg}.`,
+						10000
+					);
+					return;
+				}
 				const restored = await this.reviewStore.restoreWipBatchAsFailed(jobId, errMsg);
 				await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
 				void this.quotaTracker.refresh();
@@ -4586,6 +4834,250 @@ export default class SlideFlowPlugin extends Plugin {
 					10000
 				);
 			});
+	}
+
+	private async isLocalScriptWatcherRunAlive(
+		activeRun: ScriptWatcherActiveRun
+	): Promise<boolean> {
+		if (this.liveOwnedJobIds.has(activeRun.jobId)) {
+			return true;
+		}
+		const hbTs = Date.parse(activeRun.heartbeatAt || activeRun.startedAt || "");
+		const leaseFresh =
+			!Number.isNaN(hbTs) && Date.now() - hbTs < 4 * 90_000;
+		if (activeRun.backendMode === "hub" && activeRun.conversationId) {
+			const liveHub = await this.agyServer.getLiveHub();
+			if (!liveHub) {
+				// I10 fix: never release lock early while Antigravity Hub is restarting; rely on lease TTL
+				return leaseFresh;
+			}
+			try {
+				const conv = await getHubConversation(liveHub, activeRun.conversationId);
+				if (
+					conv &&
+					(conv.runState === "RUN_STATE_RUNNING" ||
+						conv.runState === "RUN_STATE_CANCELLING")
+				) {
+					return true;
+				}
+				return false;
+			} catch (err) {
+				console.warn(
+					"[SlideFlow ScriptWatcher] Transient Hub status error (keeping lock until lease TTL):",
+					err
+				);
+				return leaseFresh;
+			}
+		}
+		if (activeRun.pid && isPidAlive(activeRun.pid)) {
+			return true;
+		}
+		return !activeRun.pid && leaseFresh;
+	}
+
+	private async launchScriptWatcherAgent(
+		input: ScriptWatcherLaunchInput
+	): Promise<ScriptWatcherLaunchResult> {
+		const cwd = this.reviewStore.getVaultBasePath();
+		const configuredProject = (this.settings.agyProjectName || "Obsidian").trim();
+		const resolvedProj = resolveAgyProjectInfo(configuredProject, cwd);
+
+		if (!resolvedProj.id) {
+			const available = listAvailableAgyProjects()
+				.map((p) => p.name)
+				.slice(0, 8)
+				.join(", ");
+			throw new Error(
+				`Projet Antigravity « ${configuredProject} » introuvable dans ~/.gemini/config/projects/${
+					available ? ` (disponibles : ${available})` : ""
+				}.`
+			);
+		}
+
+		const jobId = input.jobId;
+		const startedAt = new Date().toISOString();
+		const modelLabel = input.modelLabel || DREAM_INBOX_ORCHESTRATOR_MODEL;
+		const convTitle = `⏰ Réveil · ${input.watcher.label}`;
+		const noteLabels = [input.watcher.label || input.watcher.key];
+
+		// Primary path: launch directly into the running Antigravity Desktop Hub
+		const liveHub = await this.agyServer.getLiveHub();
+		if (liveHub) {
+			const created = await createHubConversation(liveHub, {
+				projectId: resolvedProj.id,
+				title: convTitle,
+				model: modelLabel,
+				prompt: input.prompt,
+				tags: ["slideflow", "script-watcher", input.watcher.key],
+			});
+
+			await this.activeJobsTracker.registerJob({
+				id: jobId,
+				pid: created.hubPid,
+				cli: "Antigravity Hub",
+				model: modelLabel,
+				status: "running",
+				backendMode: "hub",
+				source: "script_watcher",
+				watcherKey: input.watcher.key,
+				watcherRunId: input.runId,
+				startedAt,
+				commentCount: 0,
+				notes: noteLabels,
+				projectName: resolvedProj.name || configuredProject,
+				projectId: created.projectId,
+				conversationId: created.conversationId,
+				instanceId: created.instanceId,
+				liveStep: `⏰ Réveil /one-shot démarré (${input.triggerReason})`,
+			});
+
+			this.attachHubJobMonitor(
+				jobId,
+				created.conversationId,
+				created.projectId,
+				liveHub,
+				"script_watcher",
+				input.watcher.label,
+				undefined,
+				input.watcher.key,
+				input.runId
+			);
+			this.refreshAgySidebarViews();
+			return {
+				jobId,
+				conversationId: created.conversationId,
+				pid: created.hubPid,
+				backendMode: "hub",
+			};
+		}
+
+		// Fallback CLI path when Antigravity Desktop App is closed
+		const cliTemplate = `agy --model "${modelLabel}" -p "{{COMMENTS}}"`;
+		const parsed = parseCommandTemplate(cliTemplate, input.prompt);
+		const jobsDir = this.activeJobsTracker.ensureJobsLogDir();
+		const fallbackInstanceId = this.agyServer.getSnapshot().instanceId;
+
+		this.liveOwnedJobIds.add(jobId);
+		await this.activeJobsTracker.registerJob({
+			id: jobId,
+			pid: null,
+			cli: parsed.displayName,
+			model: modelLabel,
+			status: "running",
+			backendMode: "cli",
+			source: "script_watcher",
+			watcherKey: input.watcher.key,
+			watcherRunId: input.runId,
+			startedAt,
+			commentCount: 0,
+			notes: noteLabels,
+			logPath: path.join(jobsDir, `${jobId}.log`),
+			agyLogPath: path.join(jobsDir, `${jobId}.agy.log`),
+			projectName: resolvedProj.name || configuredProject || null,
+			projectId: resolvedProj.id || null,
+			instanceId: fallbackInstanceId,
+			liveStep: "⏰ Démarrage Réveil CLI…",
+		});
+
+		void runCliCommand(cliTemplate, input.prompt, {
+			cwd,
+			jobsDir,
+			jobId,
+			projectName: resolvedProj.id || configuredProject,
+			disablePerTaskRemoteControl:
+				this.settings.agyServerAutoStart || this.agyServer.getSnapshot().status !== "stopped",
+			onSpawn: (pid) => {
+				void this.activeJobsTracker.updateJobPid(jobId, pid);
+				if (pid) {
+					void this.scriptWatcherEngine.updateActiveRunMetadata(
+						input.watcher.key,
+						input.runId,
+						{ pid, backendMode: "cli" }
+					);
+				}
+			},
+			onConversationId: (conversationId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { conversationId }, true);
+				void this.scriptWatcherEngine.updateActiveRunMetadata(
+					input.watcher.key,
+					input.runId,
+					{ conversationId }
+				);
+			},
+			onProjectId: (projectId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { projectId }, true);
+			},
+			onRemoteInstanceId: (liveInstanceId) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { liveInstanceId }, true);
+			},
+			onStepUpdate: (liveStep) => {
+				void this.activeJobsTracker.updateJobMetadata(jobId, { liveStep }, false);
+			},
+		})
+			.then(async (res) => {
+				this.liveOwnedJobIds.delete(jobId);
+				const finalMeta = {
+					conversationId: res.conversationId || undefined,
+					projectId: res.projectId || resolvedProj.id || undefined,
+					instanceId:
+						this.agyServer.getSnapshot().instanceId || fallbackInstanceId || undefined,
+					liveInstanceId: res.liveInstanceId || undefined,
+					agyLogPath: res.agyLogPath || undefined,
+				};
+				if (res.exitCode === 0) {
+					await this.activeJobsTracker.completeJob(jobId, 0, null, finalMeta);
+					await this.scriptWatcherEngine.onAgentRunFinished(
+						input.watcher.key,
+						input.runId,
+						0,
+						null
+					);
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					new Notice(`⏰ Réveil /one-shot terminé — ${input.watcher.label}.`, 7000);
+				} else {
+					const rawErr = (res.streamError || res.stderr || res.stdout || "")
+						.trim()
+						.replace(/\s+/g, " ");
+					const detail = rawErr ? rawErr.slice(0, 140) : "";
+					const reason = `exit ${res.exitCode}${detail ? `: ${detail}` : ""}`;
+					await this.activeJobsTracker.completeJob(
+						jobId,
+						res.exitCode,
+						detail || reason,
+						finalMeta
+					);
+					await this.scriptWatcherEngine.onAgentRunFinished(
+						input.watcher.key,
+						input.runId,
+						res.exitCode,
+						detail || reason
+					);
+					void this.quotaTracker.refresh();
+					this.refreshAllActiveUI();
+					new Notice(
+						`⏰ Réveil « ${input.watcher.label} » échoué CLI (${reason}).`,
+						10000
+					);
+				}
+			})
+			.catch(async (err: any) => {
+				this.liveOwnedJobIds.delete(jobId);
+				const errMsg = err?.message || String(err);
+				await this.activeJobsTracker.completeJob(jobId, -1, errMsg);
+				await this.scriptWatcherEngine.onAgentRunFinished(
+					input.watcher.key,
+					input.runId,
+					-1,
+					errMsg
+				);
+				void this.quotaTracker.refresh();
+				this.refreshAllActiveUI();
+				new Notice(`⏰ Réveil « ${input.watcher.label} » erreur CLI : ${errMsg}.`, 10000);
+			});
+
+		this.refreshAgySidebarViews();
+		return { jobId, conversationId: null, pid: null, backendMode: "cli" };
 	}
 
 	private async launchDreamInboxOrchestrator(
@@ -6261,6 +6753,92 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 						this.plugin.settings.dreamInboxArchiveDir = val.trim();
 						await this.plugin.saveSettings();
 						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		containerEl.createEl("h3", { text: "Script Wake-Up Watchers (Agnostic Sidecars)" });
+
+		new Setting(containerEl)
+			.setName("Auto-start Script Wake-Up Watchers with Obsidian")
+			.setDesc(
+				"Runs each registered script in _agents/slideflow_watchers.json invisibly in the background only after Obsidian Sync finishes, waking an agent in /one-shot on any non-zero exit code, error, or safety timeout (max 1 watcher per project, paused while its agent runs)."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.scriptWatchersAutoStart)
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersAutoStart = val;
+						await this.plugin.saveSettings();
+						this.plugin.applyScriptWatchersAutoStartToggle(val);
+					})
+			);
+
+		const swPollSetting = new Setting(containerEl)
+			.setName("Check interval (minutes)")
+			.setDesc(
+				`Check registered wake-up scripts every ${this.plugin.settings.scriptWatchersPollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN} min (gated on Obsidian Sync).`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(1, 30, 1)
+					.setValue(
+						this.plugin.settings.scriptWatchersPollIntervalMin ||
+							DEFAULT_SCRIPT_WATCHER_POLL_MIN
+					)
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersPollIntervalMin = val;
+						swPollSetting.setDesc(
+							`Check registered wake-up scripts every ${val} min (gated on Obsidian Sync).`
+						);
+						await this.plugin.saveSettings();
+						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		const swTimeoutSetting = new Setting(containerEl)
+			.setName("Default script timeout (seconds)")
+			.setDesc(
+				`Terminate a watcher script after ${this.plugin.settings.scriptWatchersTimeoutSec || DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC}s and wake the agent with the timeout error.`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(10, 300, 10)
+					.setValue(
+						this.plugin.settings.scriptWatchersTimeoutSec ||
+							DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC
+					)
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersTimeoutSec = val;
+						swTimeoutSetting.setDesc(
+							`Terminate a watcher script after ${val}s and wake the agent with the timeout error.`
+						);
+						await this.plugin.saveSettings();
+						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		const swSafetySetting = new Setting(containerEl)
+			.setName("Default safety wake horizon (hours)")
+			.setDesc(
+				`Fallback safety wake after ${this.plugin.settings.scriptWatchersDefaultSafetyHours || DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS}h of continuous exit 0 when a watcher omits an explicit deadline.`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(1, 168, 1)
+					.setValue(
+						this.plugin.settings.scriptWatchersDefaultSafetyHours ||
+							DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS
+					)
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersDefaultSafetyHours = val;
+						swSafetySetting.setDesc(
+							`Fallback safety wake after ${val}h of continuous exit 0 when a watcher omits an explicit deadline.`
+						);
+						await this.plugin.saveSettings();
+						this.plugin.onScriptWatchersConfigChanged();
 					})
 			);
 

@@ -20,6 +20,10 @@ import { formatJobNotesLabel, SlideFlowCliJob } from "./activeJobsTracker";
 import { DreamInboxWatcherSnapshot } from "./dreamInboxWatcher";
 import { QuotaEntry, QuotaSnapshot } from "./quotaTracker";
 import { CliSessionBatch, ReviewComment } from "./reviewStore";
+import {
+	ScriptWatcherEngineSnapshot,
+	ScriptWatcherEntry,
+} from "./scriptWatcherEngine";
 
 export const SLIDEFLOW_AGY_VIEW_TYPE = "slideflow-agy-sidebar";
 
@@ -32,6 +36,7 @@ export interface AgySidebarCallbacks {
 		overrideInstanceId?: string | null
 	) => string | null;
 	getWatcherSnapshot: () => DreamInboxWatcherSnapshot;
+	getScriptWatchersSnapshot: () => ScriptWatcherEngineSnapshot;
 	getQuotaSnapshot: () => QuotaSnapshot;
 	getJobs: () => SlideFlowCliJob[];
 	getFailedBatches: () => CliSessionBatch[];
@@ -47,6 +52,14 @@ export interface AgySidebarCallbacks {
 	onRestartWatcher: () => void;
 	onPollWatcherNow: () => Promise<void>;
 	onOpenWatcherSettings: () => void;
+	onStartScriptWatchers: () => void;
+	onPauseScriptWatchers: () => void;
+	onResumeScriptWatchers: () => void;
+	onStopScriptWatchers: () => void;
+	onCheckScriptWatchersNow: () => Promise<void>;
+	onRunSingleScriptWatcher: (key: string) => Promise<void>;
+	onToggleSingleScriptWatcher: (key: string) => Promise<void>;
+	onRemoveSingleScriptWatcher: (key: string) => Promise<void>;
 	onRefreshAll: () => Promise<void>;
 	onRefreshQuotas: () => Promise<void>;
 	onRetryFailedBatch: (groupKey: string) => Promise<void>;
@@ -55,6 +68,7 @@ export interface AgySidebarCallbacks {
 	onRemoveHistoryJob: (jobId: string) => Promise<void>;
 	subscribeServer: (listener: () => void) => () => void;
 	subscribeWatcher: (listener: () => void) => () => void;
+	subscribeScriptWatchers: (listener: () => void) => () => void;
 	subscribeJobs: (listener: () => void) => () => void;
 	subscribeQuotas: (listener: () => void) => () => void;
 }
@@ -102,10 +116,13 @@ export class AgySidebarView extends ItemView {
 	private callbacks: AgySidebarCallbacks;
 	private unsubServer: (() => void) | null = null;
 	private unsubWatcher: (() => void) | null = null;
+	private unsubScriptWatchers: (() => void) | null = null;
 	private unsubJobs: (() => void) | null = null;
 	private unsubQuotas: (() => void) | null = null;
 	private pendingDiscardConfirmKey: string | null = null;
 	private discardConfirmTimer: number | null = null;
+	private pendingDeleteWatcherKey: string | null = null;
+	private deleteWatcherTimer: number | null = null;
 	private busyRetryKeys: Set<string> = new Set();
 
 	constructor(leaf: WorkspaceLeaf, callbacks: AgySidebarCallbacks) {
@@ -128,6 +145,7 @@ export class AgySidebarView extends ItemView {
 	public async onOpen(): Promise<void> {
 		this.unsubServer = this.callbacks.subscribeServer(() => this.render());
 		this.unsubWatcher = this.callbacks.subscribeWatcher(() => this.render());
+		this.unsubScriptWatchers = this.callbacks.subscribeScriptWatchers(() => this.render());
 		this.unsubJobs = this.callbacks.subscribeJobs(() => this.render());
 		this.unsubQuotas = this.callbacks.subscribeQuotas(() => this.render());
 		this.render();
@@ -142,6 +160,10 @@ export class AgySidebarView extends ItemView {
 			this.unsubWatcher();
 			this.unsubWatcher = null;
 		}
+		if (this.unsubScriptWatchers) {
+			this.unsubScriptWatchers();
+			this.unsubScriptWatchers = null;
+		}
 		if (this.unsubJobs) {
 			this.unsubJobs();
 			this.unsubJobs = null;
@@ -154,6 +176,10 @@ export class AgySidebarView extends ItemView {
 			window.clearTimeout(this.discardConfirmTimer);
 			this.discardConfirmTimer = null;
 		}
+		if (this.deleteWatcherTimer !== null) {
+			window.clearTimeout(this.deleteWatcherTimer);
+			this.deleteWatcherTimer = null;
+		}
 	}
 
 	public render(): void {
@@ -164,6 +190,7 @@ export class AgySidebarView extends ItemView {
 
 		const serverSnap = this.callbacks.getServerSnapshot();
 		const watcherSnap = this.callbacks.getWatcherSnapshot();
+		const scriptWatchersSnap = this.callbacks.getScriptWatchersSnapshot();
 		const quotaSnap = this.callbacks.getQuotaSnapshot();
 		const jobs = this.callbacks.getJobs();
 		const failedBatches = this.callbacks.getFailedBatches();
@@ -186,6 +213,7 @@ export class AgySidebarView extends ItemView {
 
 		this.renderServerCard(container, serverSnap);
 		this.renderWatcherCard(container, watcherSnap);
+		this.renderScriptWatchersCard(container, scriptWatchersSnap);
 		this.renderQuotasCard(container, quotaSnap);
 
 		if (runningJobs.length > 0) {
@@ -372,6 +400,286 @@ export class AgySidebarView extends ItemView {
 			setupBtn.prepend(icon);
 			setIcon(icon, "hard-drive");
 			setupBtn.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
+		}
+	}
+
+	private renderScriptWatchersCard(
+		container: HTMLElement,
+		snap: ScriptWatcherEngineSnapshot
+	): void {
+		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
+
+		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
+		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
+		const dotClass =
+			snap.status === "active"
+				? "is-connected"
+				: snap.status === "checking"
+					? "is-processing"
+					: snap.status === "waiting_sync" || snap.status === "paused"
+						? "is-starting"
+						: snap.status === "error"
+							? "is-error"
+							: "is-stopped";
+		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+
+		let titleText = "Réveils · Arrêté";
+		if (snap.status === "active") titleText = "Réveils · Actif";
+		else if (snap.status === "checking") titleText = "Réveils · Vérif…";
+		else if (snap.status === "waiting_sync") titleText = "Réveils · Attente Sync";
+		else if (snap.status === "paused") titleText = "Réveils · En pause";
+		else if (snap.status === "error") titleText = "Réveils · Erreur";
+
+		statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
+
+		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
+
+		const checkBtn = controls.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: "Vérifier tous les scripts de réveil maintenant",
+				"aria-label": "Vérifier maintenant",
+			},
+		});
+		setIcon(checkBtn, "refresh-cw");
+		checkBtn.disabled = snap.status === "checking";
+		checkBtn.addEventListener("click", () => {
+			void this.callbacks.onCheckScriptWatchersNow().catch((err: any) => {
+				new Notice(`SlideFlow Réveils : ${err?.message || String(err)}`, 7000);
+			});
+		});
+
+		if (snap.status === "active" || snap.status === "checking" || snap.status === "waiting_sync") {
+			const pauseBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: { title: "Mettre en pause les réveils scripts", "aria-label": "Pause" },
+			});
+			setIcon(pauseBtn, "pause");
+			pauseBtn.addEventListener("click", () => this.callbacks.onPauseScriptWatchers());
+		} else if (snap.status === "paused") {
+			const resumeBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: { title: "Reprendre les réveils scripts", "aria-label": "Reprendre" },
+			});
+			setIcon(resumeBtn, "play");
+			resumeBtn.addEventListener("click", () => this.callbacks.onResumeScriptWatchers());
+		} else if (snap.status === "error") {
+			const retryBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: { title: "Redémarrer les réveils scripts", "aria-label": "Redémarrer" },
+			});
+			setIcon(retryBtn, "rotate-cw");
+			retryBtn.addEventListener("click", () => {
+				this.callbacks.onStopScriptWatchers();
+				this.callbacks.onStartScriptWatchers();
+			});
+		} else {
+			const startBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: { title: "Démarrer les réveils scripts", "aria-label": "Démarrer" },
+			});
+			setIcon(startBtn, "play");
+			startBtn.addEventListener("click", () => this.callbacks.onStartScriptWatchers());
+		}
+
+		if (snap.status !== "stopped") {
+			const stopBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: { title: "Arrêter les réveils scripts", "aria-label": "Arrêter" },
+			});
+			setIcon(stopBtn, "square");
+			stopBtn.addEventListener("click", () => this.callbacks.onStopScriptWatchers());
+		}
+
+		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
+		metaRow.createSpan({
+			cls: "sf-agy-pill is-watcher",
+			text: `⏰ ${snap.watchers.length} script${snap.watchers.length > 1 ? "s" : ""}`,
+		});
+		metaRow.createSpan({ cls: "sf-agy-pill", text: `${snap.pollIntervalMin}m` });
+
+		const syncLabel =
+			snap.syncGate.mode === "ready"
+				? "Sync OK"
+				: snap.syncGate.mode === "disabled"
+					? "Sync off"
+					: snap.syncGate.mode === "paused"
+						? "Sync pause"
+						: snap.syncGate.mode === "error"
+							? "Sync err"
+							: "Sync…";
+		const syncPillCls =
+			snap.syncGate.canRun
+				? "sf-agy-pill"
+				: snap.syncGate.mode === "error"
+					? "sf-agy-pill is-error"
+					: "sf-agy-pill is-project";
+		const syncPill = metaRow.createSpan({ cls: syncPillCls, text: syncLabel });
+		syncPill.setAttr("title", snap.syncGate.detail);
+
+		if (snap.lastCheckAt) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `vu ${formatHHMM(snap.lastCheckAt)}`,
+			});
+		}
+
+		if (snap.lastError) {
+			card.createDiv({
+				cls: "sf-agy-error-note",
+				text: snap.lastError.length > 160 ? `${snap.lastError.slice(0, 160)}…` : snap.lastError,
+			});
+		}
+
+		if (snap.watchers.length === 0) {
+			card.createDiv({
+				cls: "sf-agy-meta-muted",
+				text: "Aucun script enregistré (_agents/slideflow_watchers.json).",
+			});
+			return;
+		}
+
+		const list = card.createDiv({ cls: "sf-agy-script-watcher-list" });
+		for (const w of snap.watchers) {
+			this.renderScriptWatcherItem(list, w, snap.currentWatcherKey === w.key);
+		}
+	}
+
+	private renderScriptWatcherItem(
+		listEl: HTMLElement,
+		w: ScriptWatcherEntry,
+		isCheckingNow: boolean
+	): void {
+		const row = listEl.createDiv({
+			cls: `sf-agy-script-watcher-row${!w.enabled ? " is-paused" : ""}${w.activeRun ? " is-locked" : ""}`,
+		});
+
+		const top = row.createDiv({ cls: "sf-agy-script-watcher-top" });
+		const titleEl = top.createSpan({
+			cls: "sf-agy-script-watcher-name",
+			text: w.label || w.key,
+		});
+		const tipLines = [
+			`Clé : ${w.key}`,
+			`Runtime : ${w.runtime}`,
+			w.notePath ? `Note : ${w.notePath}` : "",
+			w.updatedByHost ? `Dernier agent : ${w.updatedByHost} (${w.updatedAt})` : "",
+			w.safetyWakeAt ? `Garde-fou sécurité : ${w.safetyWakeAt}` : "Garde-fou : désactivé",
+			w.lastCheckOutputSnippet ? `Dernière sortie : ${w.lastCheckOutputSnippet}` : "",
+		].filter(Boolean);
+		titleEl.setAttr("title", tipLines.join("\n"));
+
+		const btns = top.createDiv({ cls: "sf-agy-icon-group" });
+
+		const runBtn = btns.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: w.activeRun
+					? `Agent déjà actif sur ${w.activeRun.host}`
+					: `Exécuter le script de « ${w.label} » maintenant`,
+				"aria-label": "Exécuter",
+			},
+		});
+		setIcon(runBtn, "play");
+		runBtn.disabled = Boolean(w.activeRun) || isCheckingNow;
+		runBtn.addEventListener("click", () => {
+			void this.callbacks.onRunSingleScriptWatcher(w.key).catch((err: any) => {
+				new Notice(`SlideFlow Réveil « ${w.label} » : ${err?.message || String(err)}`, 7000);
+			});
+		});
+
+		const toggleBtn = btns.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: w.enabled ? "Mettre ce watcher en pause" : "Réactiver ce watcher",
+				"aria-label": w.enabled ? "Pause" : "Activer",
+			},
+		});
+		setIcon(toggleBtn, w.enabled ? "pause" : "power");
+		toggleBtn.addEventListener("click", () => {
+			void this.callbacks.onToggleSingleScriptWatcher(w.key).catch((err: any) => {
+				new Notice(`SlideFlow Réveil « ${w.label} » : ${err?.message || String(err)}`, 7000);
+			});
+		});
+
+		const isConfirmDel = this.pendingDeleteWatcherKey === w.key;
+		const delBtn = btns.createEl("button", {
+			cls: `sf-agy-icon-btn${isConfirmDel ? " is-danger-confirm" : ""}`,
+			attr: {
+				title: isConfirmDel
+					? "Cliquer à nouveau pour confirmer la suppression"
+					: "Supprimer ce watcher",
+				"aria-label": "Supprimer",
+			},
+		});
+		setIcon(delBtn, isConfirmDel ? "check" : "trash-2");
+		delBtn.addEventListener("click", () => {
+			if (this.pendingDeleteWatcherKey !== w.key) {
+				this.pendingDeleteWatcherKey = w.key;
+				if (this.deleteWatcherTimer !== null) {
+					window.clearTimeout(this.deleteWatcherTimer);
+				}
+				this.deleteWatcherTimer = window.setTimeout(() => {
+					this.pendingDeleteWatcherKey = null;
+					this.deleteWatcherTimer = null;
+					this.render();
+				}, 5000);
+				this.render();
+				return;
+			}
+			this.pendingDeleteWatcherKey = null;
+			if (this.deleteWatcherTimer !== null) {
+				window.clearTimeout(this.deleteWatcherTimer);
+				this.deleteWatcherTimer = null;
+			}
+			void this.callbacks.onRemoveSingleScriptWatcher(w.key).catch((err: any) => {
+				new Notice(`SlideFlow Réveil « ${w.label} » : ${err?.message || String(err)}`, 7000);
+			});
+		});
+
+		const meta = row.createDiv({ cls: "sf-agy-meta-row" });
+		if (w.activeRun) {
+			meta.createSpan({
+				cls: "sf-agy-pill is-project",
+				text: `🤖 Actif · ${w.activeRun.host}`,
+			});
+		} else if (isCheckingNow) {
+			meta.createSpan({ cls: "sf-agy-pill is-watcher", text: "Vérification…" });
+		} else if (!w.enabled) {
+			meta.createSpan({ cls: "sf-agy-pill", text: "Pause" });
+		} else if (
+			w.lastCheckStatus === "error" ||
+			w.lastCheckStatus === "launch_error" ||
+			w.lastCheckStatus === "triggered"
+		) {
+			meta.createSpan({
+				cls: "sf-agy-pill is-error",
+				text:
+					w.lastCheckExitCode !== null && w.lastCheckExitCode !== undefined
+						? `exit ${w.lastCheckExitCode}`
+						: "erreur",
+			});
+		} else if (w.lastCheckAt) {
+			meta.createSpan({
+				cls: "sf-agy-pill",
+				text: `exit ${w.lastCheckExitCode ?? 0}`,
+			});
+		} else {
+			meta.createSpan({ cls: "sf-agy-pill", text: w.runtime });
+		}
+
+		if (w.lastCheckAt) {
+			meta.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: formatHHMM(w.lastCheckAt),
+			});
+		}
+		if (w.safetyWakeAt) {
+			meta.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `sec ${this.formatResetShort(w.safetyWakeAt)}`,
+			});
 		}
 	}
 
@@ -627,9 +935,21 @@ export class AgySidebarView extends ItemView {
 			const inboxLabel = job.orchestratorId
 				? `📥 Orchestrateur${job.queuedDocCount && job.queuedDocCount > 1 ? ` · ${job.queuedDocCount} docs` : ""}`
 				: "📥 Dream_Inbox";
+			const pillCls =
+				job.source === "dream_inbox"
+					? "sf-agy-pill is-inbox"
+					: job.source === "script_watcher"
+						? "sf-agy-pill is-watcher"
+						: "sf-agy-pill";
+			const pillText =
+				job.source === "dream_inbox"
+					? inboxLabel
+					: job.source === "script_watcher"
+						? "⏰ Réveil script"
+						: `${job.commentCount} comm.`;
 			meta.createSpan({
-				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
-				text: job.source === "dream_inbox" ? inboxLabel : `${job.commentCount} comm.`,
+				cls: pillCls,
+				text: pillText,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });
@@ -886,9 +1206,21 @@ export class AgySidebarView extends ItemView {
 			const inboxLabel = job.orchestratorId
 				? `📥 Orchestrateur${job.queuedDocCount && job.queuedDocCount > 1 ? ` · ${job.queuedDocCount} docs` : ""}`
 				: "📥 Dream_Inbox";
+			const pillCls =
+				job.source === "dream_inbox"
+					? "sf-agy-pill is-inbox"
+					: job.source === "script_watcher"
+						? "sf-agy-pill is-watcher"
+						: "sf-agy-pill";
+			const pillText =
+				job.source === "dream_inbox"
+					? inboxLabel
+					: job.source === "script_watcher"
+						? "⏰ Réveil script"
+						: `${job.commentCount} comm.`;
 			meta.createSpan({
-				cls: job.source === "dream_inbox" ? "sf-agy-pill is-inbox" : "sf-agy-pill",
-				text: job.source === "dream_inbox" ? inboxLabel : `${job.commentCount} comm.`,
+				cls: pillCls,
+				text: pillText,
 			});
 			if (job.model) {
 				meta.createSpan({ cls: "sf-agy-pill", text: formatShortModel(job.model) });

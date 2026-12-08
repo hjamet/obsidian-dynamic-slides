@@ -4142,6 +4142,69 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	background: rgba(20, 184, 166, 0.14);
 }
 
+.sf-agy-pill.is-watcher {
+	color: #7c3aed;
+	border-color: rgba(124, 58, 237, 0.38);
+	background: rgba(139, 92, 246, 0.08);
+}
+
+.theme-dark .sf-agy-pill.is-watcher {
+	color: #c4b5fd;
+	border-color: rgba(196, 181, 253, 0.34);
+	background: rgba(139, 92, 246, 0.14);
+}
+
+.sf-agy-script-watcher-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin-top: 2px;
+}
+
+.sf-agy-script-watcher-row {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 6px 8px;
+	border-radius: 6px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+}
+
+.sf-agy-script-watcher-row.is-paused {
+	opacity: 0.65;
+}
+
+.sf-agy-script-watcher-row.is-locked {
+	border-left: 3px solid var(--interactive-accent);
+}
+
+.sf-agy-script-watcher-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.sf-agy-script-watcher-name {
+	font-size: 0.8rem;
+	font-weight: 600;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	flex: 1 1 auto;
+}
+
+.sf-agy-icon-btn.is-danger-confirm {
+	color: #dc2626;
+	border-color: rgba(220, 38, 38, 0.45);
+	background: rgba(220, 38, 38, 0.12);
+}
+
+.theme-dark .sf-agy-icon-btn.is-danger-confirm {
+	color: #f87171;
+}
+
 .sf-agy-watcher-card {
 	gap: 7px;
 }

@@ -37,7 +37,7 @@ export interface SlideFlowCliJob {
 	model: string;
 	status: "running" | "done" | "error";
 	backendMode?: "hub" | "cli";
-	source?: "review" | "dream_inbox";
+	source?: "review" | "dream_inbox" | "script_watcher";
 	startedAt: string;
 	finishedAt?: string | null;
 	exitCode?: number | null;
@@ -54,6 +54,8 @@ export interface SlideFlowCliJob {
 	liveStep?: string | null;
 	orchestratorId?: string | null;
 	queuedDocCount?: number;
+	watcherKey?: string | null;
+	watcherRunId?: string | null;
 }
 
 interface ActiveJobsPayload {

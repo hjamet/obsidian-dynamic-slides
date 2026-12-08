@@ -21,6 +21,7 @@ export const UNREAD_BASELINES_LOCK_NAME = "slideflow_unread_baselines.lock";
 export const ACTIVE_JOBS_LOCK_NAME = "slideflow_active_jobs.lock";
 export const PENDING_REVIEWS_LOCK_NAME = "slideflow_pending_reviews.lock";
 export const PDF_CACHE_LOCK_NAME = "slideflow_pdf_cache.lock";
+export const SCRIPT_WATCHERS_LOCK_NAME = "slideflow_watchers.lock";
 
 const LOCK_TIMEOUT_MS = 15_000;
 const LOCK_STALE_MS = 20_000;
