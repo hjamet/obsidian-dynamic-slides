@@ -157,7 +157,7 @@ export interface SlideFlowSettings {
 	dreamInboxPollIntervalSec: number; // Polling interval in seconds (default 20)
 	dreamInboxArchiveDir: string; // Off-vault UTF-8 archive directory
 	scriptWatchersAutoStart: boolean; // Start agnostic per-project script wake-up engine with Obsidian
-	scriptWatchersPollIntervalMin: number; // Check interval in minutes (default 5)
+	scriptWatchersPollIntervalMin: number; // Default check interval in minutes (default 15; per-script override via frontmatter/CLI)
 	scriptWatchersTimeoutSec: number; // Default per-script timeout in seconds (default 60)
 	scriptWatchersDefaultSafetyHours: number; // Default safety wake horizon in hours (default 24)
 	whisperModel: string;
@@ -6774,13 +6774,13 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 			);
 
 		const swPollSetting = new Setting(containerEl)
-			.setName("Check interval (minutes)")
+			.setName("Default check interval (minutes)")
 			.setDesc(
-				`Check registered wake-up scripts every ${this.plugin.settings.scriptWatchersPollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN} min (gated on Obsidian Sync).`
+				`Default interval for wake-up scripts: ${this.plugin.settings.scriptWatchersPollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN} min (recommended: 15 min, gated on Obsidian Sync; individual scripts may override via frontmatter or CLI when truly needed).`
 			)
 			.addSlider((slider) =>
 				slider
-					.setLimits(1, 30, 1)
+					.setLimits(1, 60, 1)
 					.setValue(
 						this.plugin.settings.scriptWatchersPollIntervalMin ||
 							DEFAULT_SCRIPT_WATCHER_POLL_MIN
@@ -6789,7 +6789,7 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 					.onChange(async (val) => {
 						this.plugin.settings.scriptWatchersPollIntervalMin = val;
 						swPollSetting.setDesc(
-							`Check registered wake-up scripts every ${val} min (gated on Obsidian Sync).`
+							`Default interval for wake-up scripts: ${val} min (recommended: 15 min, gated on Obsidian Sync; individual scripts may override via frontmatter or CLI when truly needed).`
 						);
 						await this.plugin.saveSettings();
 						this.plugin.onScriptWatchersConfigChanged();

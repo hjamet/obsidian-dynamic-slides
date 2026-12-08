@@ -41,7 +41,10 @@ import {
 import { DREAM_INBOX_ORCHESTRATOR_MODEL } from "./dreamInboxQueue";
 
 export const SCRIPT_WATCHERS_FILE_PATH = "_agents/slideflow_watchers.json";
-export const DEFAULT_SCRIPT_WATCHER_POLL_MIN = 5;
+export const DEFAULT_SCRIPT_WATCHER_POLL_MIN = 15;
+export const MIN_SCRIPT_WATCHER_INTERVAL_MIN = 1;
+export const MAX_SCRIPT_WATCHER_INTERVAL_MIN = 1440;
+export const WATCHER_DUE_TOLERANCE_MS = 2_000;
 export const DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC = 60;
 export const DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS = 24;
 
@@ -86,6 +89,9 @@ export interface ScriptWatcherEntry {
 	cwd: string;
 	handoffMessage: string;
 	model: string;
+	checkIntervalMin?: number | null;
+	targetHosts?: string[];
+	excludeHosts?: string[];
 	timeoutSec?: number | null;
 	safetyWakeAt: string | null;
 	safetyMaxSilenceMinutes: number | null;
@@ -182,10 +188,12 @@ export interface ScriptWatcherEngineSnapshot {
 	syncGate: ObsidianSyncGateStatus;
 	lastCheckAt: string | null;
 	nextCheckAt: string | null;
+	watcherNextCheckAt: Record<string, string>;
 	currentWatcherKey: string | null;
 	lastError: string | null;
 	watchers: ScriptWatcherEntry[];
 	hostName: string;
+	userName: string;
 }
 
 export interface ScriptWatcherEngineCallbacks {
@@ -211,6 +219,439 @@ export function normalizeWatcherKey(raw: string): string {
 export function normalizeNotePath(raw: string | null | undefined): string {
 	if (!raw) return "";
 	return raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+export function getCurrentOsUsername(): string {
+	try {
+		return os.userInfo().username || process.env.USERNAME || process.env.USER || "";
+	} catch {
+		return process.env.USERNAME || process.env.USER || "";
+	}
+}
+
+export function normalizeHostList(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const item of raw) {
+		const trimmed = String(item ?? "").trim();
+		if (!trimmed) continue;
+		const low = trimmed.toLowerCase();
+		if (!seen.has(low)) {
+			seen.add(low);
+			out.push(trimmed);
+		}
+	}
+	return out;
+}
+
+export function parseHostListString(raw: string): string[] {
+	const cleaned = (raw || "").trim().replace(/^\[/, "").replace(/\]$/, "");
+	if (!cleaned) return [];
+	const parts = cleaned.split(",").map((p) =>
+		p
+			.trim()
+			.replace(/^["']/, "")
+			.replace(/["']$/, "")
+			.trim()
+	);
+	return normalizeHostList(parts);
+}
+
+/**
+ * Parses an interval value (`5`, `15m`, `30min`, `1h`, `2h`, or `default`/`none`) into integer
+ * minutes in `[MIN_SCRIPT_WATCHER_INTERVAL_MIN, MAX_SCRIPT_WATCHER_INTERVAL_MIN]`.
+ */
+export function parseIntervalMinutesValue(
+	raw: string
+): { value: number | null; error: string | null } {
+	const trimmed = (raw || "")
+		.trim()
+		.replace(/^["']/, "")
+		.replace(/["']$/, "")
+		.trim()
+		.toLowerCase();
+	if (!trimmed || trimmed === "default" || trimmed === "auto" || trimmed === "none") {
+		return { value: null, error: null };
+	}
+
+	const hourMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)$/);
+	if (hourMatch) {
+		const hours = Number(hourMatch[1]);
+		const mins = Math.round(hours * 60);
+		if (
+			!Number.isFinite(hours) ||
+			mins < MIN_SCRIPT_WATCHER_INTERVAL_MIN ||
+			mins > MAX_SCRIPT_WATCHER_INTERVAL_MIN
+		) {
+			return {
+				value: null,
+				error: `Intervalle « ${raw} » hors bornes (${MIN_SCRIPT_WATCHER_INTERVAL_MIN}–${MAX_SCRIPT_WATCHER_INTERVAL_MIN} min).`,
+			};
+		}
+		return { value: mins, error: null };
+	}
+
+	const minMatch = trimmed.match(/^(\d+)\s*(?:m|min|mins|minute|minutes)?$/);
+	if (minMatch) {
+		const mins = parseInt(minMatch[1], 10);
+		if (
+			!Number.isFinite(mins) ||
+			mins < MIN_SCRIPT_WATCHER_INTERVAL_MIN ||
+			mins > MAX_SCRIPT_WATCHER_INTERVAL_MIN
+		) {
+			return {
+				value: null,
+				error: `Intervalle « ${raw} » hors bornes (${MIN_SCRIPT_WATCHER_INTERVAL_MIN}–${MAX_SCRIPT_WATCHER_INTERVAL_MIN} min).`,
+			};
+		}
+		return { value: mins, error: null };
+	}
+
+	return {
+		value: null,
+		error: `Valeur d'intervalle invalide (« ${raw} » : attendu entier ${MIN_SCRIPT_WATCHER_INTERVAL_MIN}–${MAX_SCRIPT_WATCHER_INTERVAL_MIN} min, ex. 15, 5m, 1h, ou default).`,
+	};
+}
+
+export interface ScriptFrontmatterParseResult {
+	intervalMin: number | null;
+	targetHosts: string[] | null;
+	excludeHosts: string[] | null;
+	error: string | null;
+}
+
+const FRONTMATTER_INTERVAL_KEYS = new Set([
+	"interval_min",
+	"check_interval_min",
+	"poll_interval_min",
+	"slideflow_interval_min",
+	"interval",
+]);
+const FRONTMATTER_TARGET_HOST_KEYS = new Set([
+	"target_hosts",
+	"target_host",
+	"only_hosts",
+	"only_host",
+	"slideflow_target_hosts",
+	"slideflow_target_host",
+]);
+const FRONTMATTER_EXCLUDE_HOST_KEYS = new Set([
+	"exclude_hosts",
+	"exclude_host",
+	"skip_hosts",
+	"skip_host",
+	"slideflow_exclude_hosts",
+	"slideflow_exclude_host",
+]);
+
+/**
+ * Parses optional SlideFlow metadata from a script's header / frontmatter:
+ * - Delimited frontmatter block inside comments or leading docstring:
+ *     # ---                        // ---                    """
+ *     # interval_min: 5            // interval_min: 5        ---
+ *     # exclude_hosts: HEC41700    // ---                    interval_min: 5
+ *     # ---                                                  ---
+ *                                                            """
+ * - Single-line header directive before code:
+ *     # slideflow-interval-min: 5
+ *     // slideflow-interval-min: 5
+ *     # slideflow: interval_min=5, exclude_hosts=HEC41700
+ */
+export function parseScriptWatcherFrontmatter(scriptContent: string): ScriptFrontmatterParseResult {
+	const result: ScriptFrontmatterParseResult = {
+		intervalMin: null,
+		targetHosts: null,
+		excludeHosts: null,
+		error: null,
+	};
+	if (!scriptContent || !scriptContent.trim()) return result;
+
+	const lines = scriptContent.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+	const maxLines = Math.min(lines.length, 45);
+
+	let inFrontmatter = false;
+	let inBlockDoc: "py3d" | "py3s" | "cblock" | "psblock" | null = null;
+	let activeListKey: "target" | "exclude" | null = null;
+
+	const applyKeyValue = (rawKey: string, rawVal: string): boolean => {
+		const key = rawKey.trim().toLowerCase().replace(/-/g, "_");
+		const val = rawVal.trim();
+		if (FRONTMATTER_INTERVAL_KEYS.has(key)) {
+			activeListKey = null;
+			const parsed = parseIntervalMinutesValue(val);
+			if (parsed.error) {
+				result.error = `Frontmatter du script (${rawKey}) : ${parsed.error}`;
+				return false;
+			}
+			result.intervalMin = parsed.value;
+			return true;
+		}
+		if (FRONTMATTER_TARGET_HOST_KEYS.has(key)) {
+			if (!val) {
+				activeListKey = "target";
+				if (!result.targetHosts) result.targetHosts = [];
+			} else {
+				activeListKey = null;
+				result.targetHosts = parseHostListString(val);
+			}
+			return true;
+		}
+		if (FRONTMATTER_EXCLUDE_HOST_KEYS.has(key)) {
+			if (!val) {
+				activeListKey = "exclude";
+				if (!result.excludeHosts) result.excludeHosts = [];
+			} else {
+				activeListKey = null;
+				result.excludeHosts = parseHostListString(val);
+			}
+			return true;
+		}
+		activeListKey = null;
+		return true;
+	};
+
+	for (let i = 0; i < maxLines; i++) {
+		const rawLine = lines[i];
+		const trimmed = rawLine.trim();
+
+		if (i === 0 && trimmed.startsWith("#!")) continue;
+		if (i <= 2 && /^#\s*-\*-\s*coding[:=]/i.test(trimmed)) continue;
+
+		// Handle entering/exiting leading docstring / block comment wrappers
+		if (!inBlockDoc) {
+			if (trimmed === '"""' || trimmed.startsWith('"""')) {
+				if (trimmed.length >= 6 && trimmed.endsWith('"""')) {
+					// Single-line docstring: inspect inner text for directive
+					const inner = trimmed.slice(3, -3).trim();
+					const single = inner.match(/^@?slideflow[-_ ]?interval[-_ ]?min\s*[:=]\s*(.+)$/i);
+					if (single && !applyKeyValue("interval_min", single[1])) return result;
+					continue;
+				}
+				inBlockDoc = "py3d";
+				const rest = trimmed.slice(3).trim();
+				if (rest === "---") inFrontmatter = true;
+				continue;
+			}
+			if (trimmed === "'''" || trimmed.startsWith("'''")) {
+				if (trimmed.length >= 6 && trimmed.endsWith("'''")) continue;
+				inBlockDoc = "py3s";
+				const rest = trimmed.slice(3).trim();
+				if (rest === "---") inFrontmatter = true;
+				continue;
+			}
+			if (trimmed.startsWith("/*")) {
+				if (trimmed.includes("*/")) continue;
+				inBlockDoc = "cblock";
+				const rest = trimmed.slice(2).replace(/^\*+\s*/, "").trim();
+				if (rest === "---") inFrontmatter = true;
+				continue;
+			}
+			if (trimmed.startsWith("<#")) {
+				if (trimmed.includes("#>")) continue;
+				inBlockDoc = "psblock";
+				const rest = trimmed.slice(2).trim();
+				if (rest === "---") inFrontmatter = true;
+				continue;
+			}
+		} else {
+			const closes =
+				(inBlockDoc === "py3d" && trimmed.endsWith('"""')) ||
+				(inBlockDoc === "py3s" && trimmed.endsWith("'''")) ||
+				(inBlockDoc === "cblock" && trimmed.endsWith("*/")) ||
+				(inBlockDoc === "psblock" && trimmed.endsWith("#>"));
+			if (closes) {
+				if (inFrontmatter) break;
+				inBlockDoc = null;
+				continue;
+			}
+		}
+
+		const isCommentLine =
+			inBlockDoc !== null ||
+			trimmed === "" ||
+			trimmed.startsWith("#") ||
+			trimmed.startsWith("//") ||
+			trimmed.startsWith("*");
+
+		if (!isCommentLine) {
+			// Executable code reached before any frontmatter block ended
+			break;
+		}
+
+		let cleaned = trimmed;
+		if (cleaned.startsWith("#")) {
+			cleaned = cleaned.replace(/^#+\s?/, "").trim();
+		} else if (cleaned.startsWith("//")) {
+			cleaned = cleaned.replace(/^\/\/+\s?/, "").trim();
+		} else if (inBlockDoc === "cblock" && cleaned.startsWith("*")) {
+			cleaned = cleaned.replace(/^\*+\s?/, "").trim();
+		}
+
+		if (cleaned === "---") {
+			if (!inFrontmatter) {
+				inFrontmatter = true;
+				activeListKey = null;
+				continue;
+			} else {
+				// Closing delimiter reached
+				break;
+			}
+		}
+
+		if (inFrontmatter) {
+			if (!cleaned) continue;
+			if (activeListKey && cleaned.startsWith("- ")) {
+				const item = cleaned
+					.slice(2)
+					.trim()
+					.replace(/^["']/, "")
+					.replace(/["']$/, "")
+					.trim();
+				if (item) {
+					if (activeListKey === "target") {
+						result.targetHosts = normalizeHostList([...(result.targetHosts || []), item]);
+					} else {
+						result.excludeHosts = normalizeHostList([...(result.excludeHosts || []), item]);
+					}
+				}
+				continue;
+			}
+			const kv = cleaned.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+			if (kv) {
+				if (!applyKeyValue(kv[1], kv[2])) return result;
+			}
+			continue;
+		}
+
+		// Outside delimited frontmatter: check explicit single-line SlideFlow header directives
+		if (!cleaned) continue;
+		const singleInterval = cleaned.match(/^@?slideflow[-_ ]?interval[-_ ]?min\s*[:=]\s*(.+)$/i);
+		if (singleInterval) {
+			if (!applyKeyValue("interval_min", singleInterval[1])) return result;
+			continue;
+		}
+		const singleTarget = cleaned.match(/^@?slideflow[-_ ]?target[-_ ]?hosts?\s*[:=]\s*(.+)$/i);
+		if (singleTarget) {
+			if (!applyKeyValue("target_hosts", singleTarget[1])) return result;
+			continue;
+		}
+		const singleExclude = cleaned.match(/^@?slideflow[-_ ]?exclude[-_ ]?hosts?\s*[:=]\s*(.+)$/i);
+		if (singleExclude) {
+			if (!applyKeyValue("exclude_hosts", singleExclude[1])) return result;
+			continue;
+		}
+		const compact = cleaned.match(/^@?slideflow\s*:\s*(.+)$/i);
+		if (compact) {
+			const pairs = compact[1].split(/[;,]/);
+			for (const pair of pairs) {
+				const m = pair.trim().match(/^([a-zA-Z0-9_-]+)\s*[:=]\s*(.+)$/);
+				if (m && !applyKeyValue(m[1], m[2])) return result;
+			}
+		}
+	}
+
+	return result;
+}
+
+export interface EffectiveWatcherMeta {
+	intervalMin: number;
+	hasCustomInterval: boolean;
+	targetHosts: string[];
+	excludeHosts: string[];
+	frontmatterError: string | null;
+}
+
+/**
+ * Resolves a watcher's effective check interval (explicit JSON override > script frontmatter >
+ * global default 15 min) and host targeting rules (`targetHosts` / `excludeHosts`).
+ */
+export function resolveWatcherEffectiveMeta(
+	entry: ScriptWatcherEntry,
+	defaultPollMin: number,
+	vaultBasePath?: string
+): EffectiveWatcherMeta {
+	const safeDefault = Math.max(
+		MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+		Math.min(MAX_SCRIPT_WATCHER_INTERVAL_MIN, Math.round(defaultPollMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN))
+	);
+
+	let scriptSample = entry.scriptContent || "";
+	if (!scriptSample.trim() && entry.scriptPath && vaultBasePath) {
+		try {
+			const abs = resolvePortablePath(entry.scriptPath, vaultBasePath);
+			if (abs && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+				const fd = fs.openSync(abs, "r");
+				try {
+					const buf = Buffer.alloc(4096);
+					const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+					scriptSample = buf.subarray(0, bytesRead).toString("utf8");
+				} finally {
+					fs.closeSync(fd);
+				}
+			}
+		} catch {
+			// missing external script will be caught cleanly during executeWatcherScript
+		}
+	}
+
+	const fm = parseScriptWatcherFrontmatter(scriptSample);
+	const explicitInterval =
+		typeof entry.checkIntervalMin === "number" &&
+		Number.isFinite(entry.checkIntervalMin) &&
+		entry.checkIntervalMin >= MIN_SCRIPT_WATCHER_INTERVAL_MIN &&
+		entry.checkIntervalMin <= MAX_SCRIPT_WATCHER_INTERVAL_MIN
+			? Math.round(entry.checkIntervalMin)
+			: null;
+
+	const chosenOverride = explicitInterval ?? fm.intervalMin;
+	const intervalMin = chosenOverride ?? safeDefault;
+	const targetHosts =
+		entry.targetHosts && entry.targetHosts.length > 0
+			? normalizeHostList(entry.targetHosts)
+			: fm.targetHosts || [];
+	const excludeHosts =
+		entry.excludeHosts && entry.excludeHosts.length > 0
+			? normalizeHostList(entry.excludeHosts)
+			: fm.excludeHosts || [];
+
+	return {
+		intervalMin,
+		hasCustomInterval: chosenOverride !== null && chosenOverride !== safeDefault,
+		targetHosts,
+		excludeHosts,
+		frontmatterError: fm.error,
+	};
+}
+
+/**
+ * Returns `true` if a watcher is allowed to run on the specified `(hostName, userName)`.
+ * Matches case-insensitively against BOTH OS hostname and OS username so rules stay agnostic.
+ */
+export function doesWatcherMatchHost(
+	entry: Pick<ScriptWatcherEntry, "targetHosts" | "excludeHosts">,
+	hostName: string = os.hostname(),
+	userName: string = getCurrentOsUsername()
+): boolean {
+	const ids = new Set(
+		[hostName, userName]
+			.map((s) => (s || "").trim().toLowerCase())
+			.filter(Boolean)
+	);
+	const targets = (entry.targetHosts || [])
+		.map((s) => s.trim().toLowerCase())
+		.filter(Boolean);
+	const excludes = (entry.excludeHosts || [])
+		.map((s) => s.trim().toLowerCase())
+		.filter(Boolean);
+
+	if (targets.length > 0 && !targets.some((t) => ids.has(t))) {
+		return false;
+	}
+	if (excludes.length > 0 && excludes.some((x) => ids.has(x))) {
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -278,6 +719,15 @@ export function deduplicateWatchersMap(
 			cwd: typeof entry.cwd === "string" ? entry.cwd.trim() : "",
 			handoffMessage: typeof entry.handoffMessage === "string" ? entry.handoffMessage : "",
 			model: typeof entry.model === "string" ? entry.model.trim() : "",
+			checkIntervalMin:
+				typeof entry.checkIntervalMin === "number" &&
+				Number.isFinite(entry.checkIntervalMin) &&
+				entry.checkIntervalMin >= MIN_SCRIPT_WATCHER_INTERVAL_MIN &&
+				entry.checkIntervalMin <= MAX_SCRIPT_WATCHER_INTERVAL_MIN
+					? Math.round(entry.checkIntervalMin)
+					: null,
+			targetHosts: normalizeHostList(entry.targetHosts),
+			excludeHosts: normalizeHostList(entry.excludeHosts),
 			safetyWakeAt: entry.safetyWakeAt || null,
 			safetyMaxSilenceMinutes:
 				typeof entry.safetyMaxSilenceMinutes === "number" &&
@@ -590,7 +1040,8 @@ function killProcessTreeInvisibly(pid: number | undefined): void {
 export async function executeWatcherScript(
 	entry: ScriptWatcherEntry,
 	vaultBasePath: string,
-	timeoutSec: number
+	timeoutSec: number,
+	effectiveIntervalMin?: number
 ): Promise<ScriptExecutionResult> {
 	const startedMs = Date.now();
 	const safeTimeoutMs = Math.max(5, Math.min(600, timeoutSec || DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC)) * 1000;
@@ -676,6 +1127,10 @@ export async function executeWatcherScript(
 		SLIDEFLOW_WATCHER_LABEL: entry.label,
 		SLIDEFLOW_NOTE_PATH: entry.notePath || "",
 		SLIDEFLOW_HOST: os.hostname(),
+		SLIDEFLOW_USER: getCurrentOsUsername(),
+		SLIDEFLOW_INTERVAL_MIN: String(
+			effectiveIntervalMin || entry.checkIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+		),
 		SLIDEFLOW_LAST_WAKE_AT: entry.lastWakeAt || "",
 		SLIDEFLOW_LAST_AGENT_AT: entry.updatedAt || "",
 		SLIDEFLOW_LAST_AGENT_HOST: entry.updatedByHost || "",
@@ -929,9 +1384,9 @@ export function buildScriptWatcherWakePrompt(params: {
 		``,
 		`## 3. Protocole obligatoire (/one-shot, Notes Obsidian, Mise à jour du Watcher & Clôture)`,
 		`1. **Applique intégralement le skill \`/one-shot\`** (\`${oneShotSkillPath}\`) en totale autonomie (zéro \`ask_question\`).`,
-		`2. **Anti-réentrance active** : tant que ta session tourne, SlideFlow maintient ce watcher en pause (aucune relance parallèle toutes les 5 min). Le verrou sera libéré automatiquement à la fin de ta session.`,
+		`2. **Anti-réentrance active** : tant que ta session tourne, SlideFlow maintient ce watcher en pause (aucune relance parallèle). Le verrou sera libéré automatiquement à la fin de ta session.`,
 		`3. **Mettre à jour, corriger ou supprimer le watcher avant de terminer** (unicité stricte garantie : 1 seul watcher par projet/note, script embarqué synchronisé Multi-PC) :`,
-		`   - Mettre à jour le script, le message de relais et le garde-fou :`,
+		`   - Mettre à jour le script, le message de relais et le garde-fou (fréquence par défaut : **15 min** — **recommandation stricte de sobriété : toujours rester sur 15 min tant que cela suffit** et ne surcharger via \`--interval-min <N>\` ou frontmatter \`# --- / # interval_min: <N> / # ---\` qu'en cas de besoin réel justifié ; ciblage d'un autre PC possible via \`--exclude-host self\` ou \`--target-host <host>\`) :`,
 		`     \`python ${JSON.stringify(params.cliScriptPath)} upsert --key ${JSON.stringify(watcher.key)} --label ${JSON.stringify(watcher.label)}${watcher.notePath ? ` --note ${JSON.stringify(watcher.notePath)}` : ""} --runtime ${watcher.runtime} --script-file "<chemin_script>" --handoff "<nouvelles instructions pour le prochain réveil>" --safety-hours 24\``,
 		`   - Mettre en pause ou supprimer si la surveillance est terminée :`,
 		`     \`python ${JSON.stringify(params.cliScriptPath)} pause ${JSON.stringify(watcher.key)}\` ou \`python ${JSON.stringify(params.cliScriptPath)} remove ${JSON.stringify(watcher.key)}\``,
@@ -956,6 +1411,7 @@ export class ScriptWatcherEngine {
 	private syncGate: ObsidianSyncGate;
 	private callbacks: ScriptWatcherEngineCallbacks;
 	private hostName: string;
+	private userName: string;
 
 	private status: ScriptWatcherEngineStatus = "stopped";
 	private statusDetail: string = "Arrêté";
@@ -974,9 +1430,15 @@ export class ScriptWatcherEngine {
 	private ownedRuns: Map<string, string> = new Map();
 	/**
 	 * In-memory check telemetry (`exit 0`, suppressed duplicate errors, etc.) kept off the synced
-	 * JSON file so routine 5-min checks produce ZERO Obsidian Sync writes (fixes C2 & reduces I2).
+	 * JSON file so routine checks produce ZERO Obsidian Sync writes (fixes C2 & reduces I2).
 	 */
 	private localTelemetry: Map<string, LocalCheckTelemetry> = new Map();
+	/** Per-watcher next scheduled check timestamp (`ms`), supporting per-script intervals (default 15m). */
+	private watcherNextDueMs: Map<string, number> = new Map();
+	/** Last observed `updatedAt` per watcher key so remote Sync updates become due immediately. */
+	private watcherLastUpdatedAt: Map<string, string> = new Map();
+	/** Last observed or self-written `mtimeMs` of `_agents/slideflow_watchers.json` (zero-loop remote sync detection). */
+	private lastRegistryMtimeMs: number = 0;
 
 	private pollTimer: ReturnType<typeof setTimeout> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -987,12 +1449,14 @@ export class ScriptWatcherEngine {
 		app: App,
 		syncGate: ObsidianSyncGate,
 		callbacks: ScriptWatcherEngineCallbacks,
-		hostName: string = os.hostname()
+		hostName: string = os.hostname(),
+		userName: string = getCurrentOsUsername()
 	) {
 		this.app = app;
 		this.syncGate = syncGate;
 		this.callbacks = callbacks;
 		this.hostName = hostName;
+		this.userName = userName;
 	}
 
 	public subscribe(listener: (snap: ScriptWatcherEngineSnapshot) => void): () => void {
@@ -1004,13 +1468,23 @@ export class ScriptWatcherEngine {
 
 	public getSnapshot(): ScriptWatcherEngineSnapshot {
 		const cfg = this.callbacks.getConfig();
+		const watcherNextCheckAt: Record<string, string> = {};
+		for (const [k, ts] of this.watcherNextDueMs.entries()) {
+			if (Number.isFinite(ts) && ts > 0) {
+				watcherNextCheckAt[k] = new Date(ts).toISOString();
+			}
+		}
 		return {
 			status: this.status,
 			statusDetail: this.statusDetail,
-			pollIntervalMin: Math.max(1, cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN),
+			pollIntervalMin: Math.max(
+				MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+				cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+			),
 			syncGate: this.syncGate.getStatus(),
 			lastCheckAt: this.lastCheckAt,
 			nextCheckAt: this.nextCheckAt,
+			watcherNextCheckAt,
 			currentWatcherKey: this.currentWatcherKey,
 			lastError: this.lastError,
 			watchers: this.cachedWatchers.map((w) => {
@@ -1036,6 +1510,7 @@ export class ScriptWatcherEngine {
 				return merged;
 			}),
 			hostName: this.hostName,
+			userName: this.userName,
 		};
 	}
 
@@ -1060,12 +1535,7 @@ export class ScriptWatcherEngine {
 				}
 				if (gateStatus.canRun && this.pendingCheckAfterSync) {
 					this.pendingCheckAfterSync = false;
-					const cfg = this.callbacks.getConfig();
-					const pollMs =
-						Math.max(1, cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN) * 60_000;
-					const lastTs = this.lastCheckAt ? Date.parse(this.lastCheckAt) : 0;
-					// C2 fix: never re-trigger immediately if a full cycle just finished < pollMs ago
-					if (!lastTs || Date.now() - lastTs >= pollMs) {
+					if (this.hasAnyDueWatcherOrRegistryChanged()) {
 						void this.checkAllNow(false);
 					} else {
 						this.status = "active";
@@ -1073,6 +1543,12 @@ export class ScriptWatcherEngine {
 						this.scheduleNextCycle();
 						this.emit();
 					}
+					return;
+				}
+				if (gateStatus.canRun && !this.cycleRunning && this.hasRegistryFileChangedOnDisk()) {
+					// Obsidian Sync just downloaded a remote registry update (e.g. cross-PC task or new script):
+					// run immediately for newly added/updated watchers without re-running unchanged ones!
+					void this.checkAllNow(false);
 					return;
 				}
 				if (!gateStatus.canRun && this.status === "active") {
@@ -1174,6 +1650,19 @@ export class ScriptWatcherEngine {
 	}
 
 	public onConfigChanged(): void {
+		const cfg = this.callbacks.getConfig();
+		const defaultMin = Math.max(
+			MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+			cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+		);
+		const vaultBasePath = this.callbacks.getVaultBasePath();
+		const now = Date.now();
+		for (const w of this.cachedWatchers) {
+			const meta = resolveWatcherEffectiveMeta(w, defaultMin, vaultBasePath);
+			if (!meta.hasCustomInterval && this.watcherNextDueMs.has(w.key)) {
+				this.watcherNextDueMs.set(w.key, this.computeNextWatcherDueMs(now, meta.intervalMin));
+			}
+		}
 		if (this.started && !this.paused) {
 			this.scheduleNextCycle();
 		}
@@ -1186,6 +1675,7 @@ export class ScriptWatcherEngine {
 				this.app,
 				SCRIPT_WATCHERS_FILE_PATH
 			);
+			this.recordRegistryMtime();
 			if (!res || !res.data || typeof res.data.watchers !== "object") {
 				this.cachedWatchers = [];
 			} else {
@@ -1236,17 +1726,66 @@ export class ScriptWatcherEngine {
 			this.cachedWatchers = entries;
 			this.emit();
 
+			const cfg = this.callbacks.getConfig();
+			const defaultMin = Math.max(
+				MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+				cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+			);
+			const vaultBasePath = this.callbacks.getVaultBasePath();
+			const activeKeys = new Set<string>();
+			let evaluatedCount = 0;
+
 			// C2 fix: gate was verified at cycle start (ensuring synced registry); never abort mid-cycle
 			// because our own claims/heartbeats or user note edits trigger Obsidian Sync passes.
 			for (const entry of entries) {
 				if (!this.started && !manual) break;
 				if (this.paused && !manual) break;
-				if (!entry.enabled) continue;
+				if (!entry.enabled) {
+					this.watcherNextDueMs.delete(entry.key);
+					continue;
+				}
+				const meta = resolveWatcherEffectiveMeta(entry, defaultMin, vaultBasePath);
+				if (!doesWatcherMatchHost(meta, this.hostName, this.userName)) {
+					this.watcherNextDueMs.delete(entry.key);
+					this.watcherLastUpdatedAt.set(entry.key, entry.updatedAt);
+					continue;
+				}
+				activeKeys.add(entry.key);
 
+				if (!manual) {
+					const nowMs = Date.now();
+					const dueMs = this.watcherNextDueMs.get(entry.key);
+					const prevUpdated = this.watcherLastUpdatedAt.get(entry.key);
+					const isNewOrUpdated = !prevUpdated || prevUpdated !== entry.updatedAt;
+					const isDue =
+						dueMs === undefined ||
+						isNewOrUpdated ||
+						nowMs >= dueMs - WATCHER_DUE_TOLERANCE_MS;
+					if (!isDue) {
+						continue;
+					}
+				}
+
+				evaluatedCount++;
 				await this.evaluateSingleWatcher(entry.key, false);
 			}
 
-			this.lastCheckAt = new Date().toISOString();
+			// Prune scheduling maps for deleted/disabled/other-host watchers
+			for (const k of Array.from(this.watcherNextDueMs.keys())) {
+				if (!activeKeys.has(k)) {
+					this.watcherNextDueMs.delete(k);
+				}
+			}
+			const existingKeys = new Set(entries.map((e) => e.key));
+			for (const k of Array.from(this.watcherLastUpdatedAt.keys())) {
+				if (!existingKeys.has(k)) {
+					this.watcherLastUpdatedAt.delete(k);
+				}
+			}
+
+			if (evaluatedCount > 0 || manual || !this.lastCheckAt) {
+				this.lastCheckAt = new Date().toISOString();
+			}
 			await this.refreshWatchersFromDisk();
 			if (!this.pendingCheckAfterSync) {
 				this.status = !this.started ? "stopped" : this.paused ? "paused" : "active";
@@ -1360,6 +1899,11 @@ export class ScriptWatcherEngine {
 		const finishedMs = Date.now();
 		const finishedIso = new Date(finishedMs).toISOString();
 		const cfg = this.callbacks.getConfig();
+		const defaultMin = Math.max(
+			MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+			cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+		);
+		let finishedEntry: ScriptWatcherEntry | null = null;
 		await this.mutateStore((store) => {
 			const entry = store.watchers[norm];
 			if (!entry) return false;
@@ -1371,7 +1915,7 @@ export class ScriptWatcherEngine {
 				entry.activeRun = null;
 			}
 			// I3 fix: ensure a finished agent whose run exceeded a short safety window is not immediately
-			// re-woken on the next 5-min cycle if it did not manually bump safetyWakeAt.
+			// re-woken on the next cycle if it did not manually bump safetyWakeAt.
 			if (wasSafetyRun || entry.safetyMaxSilenceMinutes) {
 				const rollMins =
 					entry.safetyMaxSilenceMinutes ||
@@ -1388,9 +1932,22 @@ export class ScriptWatcherEngine {
 			entry.lastRunFinishedAt = finishedIso;
 			entry.lastRunExitCode = exitCode;
 			entry.lastRunError = errorSummary;
+			finishedEntry = { ...entry };
 			return true;
 		});
+		if (finishedEntry) {
+			const resolved = resolveWatcherEffectiveMeta(
+				finishedEntry,
+				defaultMin,
+				this.callbacks.getVaultBasePath()
+			);
+			this.watcherLastUpdatedAt.set(norm, (finishedEntry as ScriptWatcherEntry).updatedAt);
+			this.watcherNextDueMs.set(norm, this.computeNextWatcherDueMs(finishedMs, resolved.intervalMin));
+		}
 		await this.refreshWatchersFromDisk();
+		if (this.started && !this.paused && !this.cycleRunning) {
+			this.scheduleNextCycle();
+		}
 	}
 
 	private async evaluateSingleWatcher(rawKey: string, manualNotify: boolean): Promise<void> {
@@ -1405,10 +1962,42 @@ export class ScriptWatcherEngine {
 			if (!currentEntry) return;
 			if (!currentEntry.enabled && !manualNotify) return;
 
+			const cfg = this.callbacks.getConfig();
+			const defaultMin = Math.max(
+				MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+				cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+			);
+			const vaultBasePath = this.callbacks.getVaultBasePath();
+			const meta = resolveWatcherEffectiveMeta(currentEntry, defaultMin, vaultBasePath);
+			this.watcherLastUpdatedAt.set(key, currentEntry.updatedAt);
+
+			// 0. Host targeting filter (`targetHosts` / `excludeHosts`): skip cleanly on non-matching PCs
+			//    (avoids both unnecessary script spawns and false safetyWakeAt wakes on the wrong PC).
+			if (!doesWatcherMatchHost(meta, this.hostName, this.userName)) {
+				this.watcherNextDueMs.delete(key);
+				if (manualNotify) {
+					const desc =
+						meta.targetHosts.length > 0
+							? `ciblé sur ${meta.targetHosts.join(", ")}`
+							: `exclu sur ${meta.excludeHosts.join(", ")}`;
+					this.callbacks.onNotify?.(
+						`SlideFlow Réveil « ${currentEntry.label} » ignoré sur ce PC (${this.hostName} : ${desc}).`,
+						5000
+					);
+				}
+				return;
+			}
+
 			// 1. Strict anti-reentrancy + Cross-PC lock check
 			if (currentEntry.activeRun) {
 				const stillLocked = await this.checkOrHealActiveRun(currentEntry);
 				if (stillLocked) {
+					const alignedDue = this.computeNextWatcherDueMs(Date.now(), meta.intervalMin);
+					const remoteCheckCap =
+						currentEntry.activeRun.host !== this.hostName
+							? Date.now() + Math.floor(CROSS_PC_LEASE_TTL_MS / 2)
+							: alignedDue;
+					this.watcherNextDueMs.set(key, Math.min(alignedDue, remoteCheckCap));
 					if (manualNotify) {
 						this.callbacks.onNotify?.(
 							`SlideFlow Réveil « ${currentEntry.label} » en pause : agent déjà actif sur ${currentEntry.activeRun.host}.`,
@@ -1419,14 +2008,23 @@ export class ScriptWatcherEngine {
 				}
 			}
 
-			// 2. Execute script strictly invisibly
-			const cfg = this.callbacks.getConfig();
+			// 2. Execute script strictly invisibly (or Fail-Fast if script frontmatter metadata is invalid)
 			const timeoutSec =
 				currentEntry.timeoutSec || cfg.defaultTimeoutSec || DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC;
-			const vaultBasePath = this.callbacks.getVaultBasePath();
-			const execution = await executeWatcherScript(currentEntry, vaultBasePath, timeoutSec);
+			const execution: ScriptExecutionResult = meta.frontmatterError
+				? {
+						exitCode: null,
+						stdout: "",
+						stderr: "",
+						spawnError: meta.frontmatterError,
+						timedOut: false,
+						durationMs: 0,
+						commandSummary: `${currentEntry.runtime} frontmatter`,
+					}
+				: await executeWatcherScript(currentEntry, vaultBasePath, timeoutSec, meta.intervalMin);
 			const nowMs = Date.now();
 			const nowIso = new Date(nowMs).toISOString();
+			this.watcherNextDueMs.set(key, this.computeNextWatcherDueMs(nowMs, meta.intervalMin));
 			const decision = evaluateWatcherWakeDecision(currentEntry, execution, nowMs);
 			const snippet = summarizeExecutionOutput(execution);
 
@@ -1680,6 +2278,7 @@ export class ScriptWatcherEngine {
 					JSON.stringify({ version: 1, watchers }, null, 2) + "\n"
 				);
 			}
+			this.recordRegistryMtime();
 			return Object.values(watchers).sort((a, b) => a.label.localeCompare(b.label, "fr"));
 		});
 	}
@@ -1714,8 +2313,69 @@ export class ScriptWatcherEngine {
 					SCRIPT_WATCHERS_FILE_PATH,
 					JSON.stringify(store, null, 2) + "\n"
 				);
+				this.recordRegistryMtime();
 			}
 		});
+	}
+
+	private readRegistryMtimeMs(): number {
+		try {
+			const absPath = resolveVaultAbsPath(this.app, SCRIPT_WATCHERS_FILE_PATH);
+			if (!absPath || !fs.existsSync(absPath)) return 0;
+			return fs.statSync(absPath).mtimeMs || 0;
+		} catch {
+			return 0;
+		}
+	}
+
+	private recordRegistryMtime(): void {
+		this.lastRegistryMtimeMs = this.readRegistryMtimeMs();
+	}
+
+	private hasRegistryFileChangedOnDisk(): boolean {
+		const currentMtime = this.readRegistryMtimeMs();
+		return currentMtime > 0 && currentMtime !== this.lastRegistryMtimeMs;
+	}
+
+	private hasAnyDueWatcherOrRegistryChanged(): boolean {
+		if (this.hasRegistryFileChangedOnDisk()) return true;
+		if (!this.lastCheckAt) return true;
+		const now = Date.now();
+		const cfg = this.callbacks.getConfig();
+		const defaultMin = Math.max(
+			MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+			cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+		);
+		const vaultBasePath = this.callbacks.getVaultBasePath();
+		for (const w of this.cachedWatchers) {
+			if (!w.enabled) continue;
+			const meta = resolveWatcherEffectiveMeta(w, defaultMin, vaultBasePath);
+			if (!doesWatcherMatchHost(meta, this.hostName, this.userName)) continue;
+			const dueMs = this.watcherNextDueMs.get(w.key);
+			const prevUpdated = this.watcherLastUpdatedAt.get(w.key);
+			if (dueMs === undefined || !prevUpdated || prevUpdated !== w.updatedAt) {
+				return true;
+			}
+			if (now >= dueMs - WATCHER_DUE_TOLERANCE_MS) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private computeNextWatcherDueMs(nowMs: number, intervalMin: number): number {
+		const intervalMs =
+			Math.max(MIN_SCRIPT_WATCHER_INTERVAL_MIN, Math.round(intervalMin)) * 60_000;
+		const staggerMs = computeHostStaggerMs(
+			this.hostName,
+			Math.min(HOST_STAGGER_WINDOW_MS, Math.floor(intervalMs / 4))
+		);
+		let nextSlotMs =
+			Math.floor((nowMs - staggerMs) / intervalMs) * intervalMs + intervalMs + staggerMs;
+		if (nextSlotMs - nowMs < Math.floor(intervalMs * 0.5)) {
+			nextSlotMs += intervalMs;
+		}
+		return nextSlotMs;
 	}
 
 	private scheduleNextCycle(): void {
@@ -1725,14 +2385,27 @@ export class ScriptWatcherEngine {
 			return;
 		}
 		const cfg = this.callbacks.getConfig();
-		const intervalMs =
-			Math.max(1, cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN) * 60_000;
-		const staggerMs = computeHostStaggerMs(this.hostName, Math.min(HOST_STAGGER_WINDOW_MS, Math.floor(intervalMs / 4)));
+		const defaultMin = Math.max(
+			MIN_SCRIPT_WATCHER_INTERVAL_MIN,
+			cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
+		);
+		const vaultBasePath = this.callbacks.getVaultBasePath();
 		const now = Date.now();
-		// Align onto deterministic host-staggered slots of `intervalMs`
-		const nextSlotMs =
-			Math.floor((now - staggerMs) / intervalMs) * intervalMs + intervalMs + staggerMs;
-		const delayMs = Math.max(5_000, nextSlotMs - now);
+		let earliestTargetMs = this.computeNextWatcherDueMs(now, defaultMin);
+
+		for (const w of this.cachedWatchers) {
+			if (!w.enabled) continue;
+			const meta = resolveWatcherEffectiveMeta(w, defaultMin, vaultBasePath);
+			if (!doesWatcherMatchHost(meta, this.hostName, this.userName)) continue;
+			const dueMs = this.watcherNextDueMs.get(w.key);
+			if (dueMs === undefined) {
+				earliestTargetMs = Math.min(earliestTargetMs, now + 5_000);
+			} else if (dueMs < earliestTargetMs) {
+				earliestTargetMs = dueMs;
+			}
+		}
+
+		const delayMs = Math.max(5_000, earliestTargetMs - now);
 		this.nextCheckAt = new Date(now + delayMs).toISOString();
 
 		this.pollTimer = setTimeout(() => {

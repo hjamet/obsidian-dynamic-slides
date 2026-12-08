@@ -21,6 +21,8 @@ import { DreamInboxWatcherSnapshot } from "./dreamInboxWatcher";
 import { QuotaEntry, QuotaSnapshot } from "./quotaTracker";
 import { CliSessionBatch, ReviewComment } from "./reviewStore";
 import {
+	doesWatcherMatchHost,
+	resolveWatcherEffectiveMeta,
 	ScriptWatcherEngineSnapshot,
 	ScriptWatcherEntry,
 } from "./scriptWatcherEngine";
@@ -78,6 +80,13 @@ function formatHHMM(iso: string | null | undefined): string {
 	const d = new Date(iso);
 	if (isNaN(d.getTime())) return "--:--";
 	return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatIntervalShort(minutes: number): string {
+	if (minutes >= 60 && minutes % 60 === 0) {
+		return `${minutes / 60}h`;
+	}
+	return `${minutes}m`;
 }
 
 function formatShortModel(model: string): string {
@@ -497,11 +506,20 @@ export class AgySidebarView extends ItemView {
 			cls: "sf-agy-pill is-watcher",
 			text: `⏰ ${snap.watchers.length} script${snap.watchers.length > 1 ? "s" : ""}`,
 		});
-		metaRow.createSpan({ cls: "sf-agy-pill", text: `${snap.pollIntervalMin}m` });
+		const defaultIvPill = metaRow.createSpan({
+			cls: "sf-agy-pill",
+			text: formatIntervalShort(snap.pollIntervalMin),
+		});
+		defaultIvPill.setAttr(
+			"title",
+			`Fréquence par défaut : ${snap.pollIntervalMin} min (surcharge possible par script via frontmatter)`
+		);
 
 		const syncLabel =
 			snap.syncGate.mode === "ready"
-				? "Sync OK"
+				? snap.syncGate.watchersFileSyncAllowed
+					? "Sync OK"
+					: "Sync ⚠"
 				: snap.syncGate.mode === "disabled"
 					? "Sync off"
 					: snap.syncGate.mode === "paused"
@@ -510,18 +528,28 @@ export class AgySidebarView extends ItemView {
 							? "Sync err"
 							: "Sync…";
 		const syncPillCls =
-			snap.syncGate.canRun
+			snap.syncGate.canRun && snap.syncGate.watchersFileSyncAllowed
 				? "sf-agy-pill"
-				: snap.syncGate.mode === "error"
+				: snap.syncGate.mode === "error" || !snap.syncGate.watchersFileSyncAllowed
 					? "sf-agy-pill is-error"
 					: "sf-agy-pill is-project";
 		const syncPill = metaRow.createSpan({ cls: syncPillCls, text: syncLabel });
-		syncPill.setAttr("title", snap.syncGate.detail);
+		syncPill.setAttr(
+			"title",
+			snap.syncGate.watchersFileSyncWarning || snap.syncGate.detail
+		);
 
 		if (snap.lastCheckAt) {
 			metaRow.createSpan({
 				cls: "sf-agy-meta-muted",
 				text: `vu ${formatHHMM(snap.lastCheckAt)}`,
+			});
+		}
+
+		if (snap.syncGate.watchersFileSyncWarning) {
+			card.createDiv({
+				cls: "sf-agy-error-note",
+				text: `⚠️ ${snap.syncGate.watchersFileSyncWarning}`,
 			});
 		}
 
@@ -542,17 +570,27 @@ export class AgySidebarView extends ItemView {
 
 		const list = card.createDiv({ cls: "sf-agy-script-watcher-list" });
 		for (const w of snap.watchers) {
-			this.renderScriptWatcherItem(list, w, snap.currentWatcherKey === w.key);
+			this.renderScriptWatcherItem(list, w, snap);
 		}
 	}
 
 	private renderScriptWatcherItem(
 		listEl: HTMLElement,
 		w: ScriptWatcherEntry,
-		isCheckingNow: boolean
+		snap: ScriptWatcherEngineSnapshot
 	): void {
+		const isCheckingNow = snap.currentWatcherKey === w.key;
+		const metaInfo = resolveWatcherEffectiveMeta(
+			w,
+			snap.pollIntervalMin,
+			this.callbacks.getVaultBasePath()
+		);
+		const matchesHost = doesWatcherMatchHost(metaInfo, snap.hostName, snap.userName);
+		const hasHostRule = metaInfo.targetHosts.length > 0 || metaInfo.excludeHosts.length > 0;
+		const nextCheckIso = snap.watcherNextCheckAt?.[w.key] || null;
+
 		const row = listEl.createDiv({
-			cls: `sf-agy-script-watcher-row${!w.enabled ? " is-paused" : ""}${w.activeRun ? " is-locked" : ""}`,
+			cls: `sf-agy-script-watcher-row${!w.enabled ? " is-paused" : ""}${w.activeRun ? " is-locked" : ""}${!matchesHost ? " is-other-host" : ""}`,
 		});
 
 		const top = row.createDiv({ cls: "sf-agy-script-watcher-top" });
@@ -560,9 +598,18 @@ export class AgySidebarView extends ItemView {
 			cls: "sf-agy-script-watcher-name",
 			text: w.label || w.key,
 		});
+		const hostRuleSummary =
+			metaInfo.targetHosts.length > 0
+				? `uniquement ${metaInfo.targetHosts.join(", ")}`
+				: metaInfo.excludeHosts.length > 0
+					? `sauf ${metaInfo.excludeHosts.join(", ")}`
+					: "";
 		const tipLines = [
 			`Clé : ${w.key}`,
 			`Runtime : ${w.runtime}`,
+			`Fréquence : ${metaInfo.intervalMin} min${metaInfo.hasCustomInterval ? " (surcharge script)" : " (défaut)"}`,
+			nextCheckIso && matchesHost ? `Prochain check : ${formatHHMM(nextCheckIso)}` : "",
+			hostRuleSummary ? `Cible PC : ${hostRuleSummary}` : "",
 			w.notePath ? `Note : ${w.notePath}` : "",
 			w.updatedByHost ? `Dernier agent : ${w.updatedByHost} (${w.updatedAt})` : "",
 			w.safetyWakeAt ? `Garde-fou sécurité : ${w.safetyWakeAt}` : "Garde-fou : désactivé",
@@ -577,12 +624,14 @@ export class AgySidebarView extends ItemView {
 			attr: {
 				title: w.activeRun
 					? `Agent déjà actif sur ${w.activeRun.host}`
-					: `Exécuter le script de « ${w.label} » maintenant`,
+					: !matchesHost
+						? `Ciblé pour un autre PC (${hostRuleSummary})`
+						: `Exécuter le script de « ${w.label} » maintenant`,
 				"aria-label": "Exécuter",
 			},
 		});
 		setIcon(runBtn, "play");
-		runBtn.disabled = Boolean(w.activeRun) || isCheckingNow;
+		runBtn.disabled = Boolean(w.activeRun) || isCheckingNow || !matchesHost;
 		runBtn.addEventListener("click", () => {
 			void this.callbacks.onRunSingleScriptWatcher(w.key).catch((err: any) => {
 				new Notice(`SlideFlow Réveil « ${w.label} » : ${err?.message || String(err)}`, 7000);
@@ -644,6 +693,12 @@ export class AgySidebarView extends ItemView {
 				cls: "sf-agy-pill is-project",
 				text: `🤖 Actif · ${w.activeRun.host}`,
 			});
+		} else if (!matchesHost) {
+			const otherPill = meta.createSpan({
+				cls: "sf-agy-pill",
+				text: "🖥️ Autre PC",
+			});
+			otherPill.setAttr("title", `Cible PC : ${hostRuleSummary}`);
 		} else if (isCheckingNow) {
 			meta.createSpan({ cls: "sf-agy-pill is-watcher", text: "Vérification…" });
 		} else if (!w.enabled) {
@@ -669,13 +724,32 @@ export class AgySidebarView extends ItemView {
 			meta.createSpan({ cls: "sf-agy-pill", text: w.runtime });
 		}
 
+		if (metaInfo.hasCustomInterval) {
+			const ivPill = meta.createSpan({
+				cls: "sf-agy-pill is-watcher",
+				text: `⏱ ${formatIntervalShort(metaInfo.intervalMin)}`,
+			});
+			ivPill.setAttr(
+				"title",
+				`Fréquence personnalisée (${metaInfo.intervalMin} min au lieu de ${snap.pollIntervalMin} min par défaut)`
+			);
+		}
+
+		if (matchesHost && hasHostRule) {
+			const hostPill = meta.createSpan({
+				cls: "sf-agy-pill is-project",
+				text: "🖥️ Ce PC",
+			});
+			hostPill.setAttr("title", `Cible PC : ${hostRuleSummary}`);
+		}
+
 		if (w.lastCheckAt) {
 			meta.createSpan({
 				cls: "sf-agy-meta-muted",
 				text: formatHHMM(w.lastCheckAt),
 			});
 		}
-		if (w.safetyWakeAt) {
+		if (w.safetyWakeAt && matchesHost) {
 			meta.createSpan({
 				cls: "sf-agy-meta-muted",
 				text: `sec ${this.formatResetShort(w.safetyWakeAt)}`,

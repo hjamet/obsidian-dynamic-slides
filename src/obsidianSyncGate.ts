@@ -46,6 +46,15 @@ export interface ObsidianSyncGateStatus {
 	rawStatus: string;
 	syncStatusText: string;
 	pendingServerFiles: number;
+	watchersFileSyncAllowed: boolean;
+	watchersFileSyncWarning: string | null;
+}
+
+export interface InternalSyncFilterLike {
+	allowTypes?: Set<string> | string[];
+	allowSpecialFiles?: Set<string> | string[];
+	ignoreFolders?: string[];
+	allowSyncFile?: (filePath: string, isFolder?: boolean) => boolean;
 }
 
 export interface InternalSyncServerLike {
@@ -65,6 +74,7 @@ export interface InternalSyncInstanceLike {
 	syncStatus?: string;
 	fileRetry?: Record<string, unknown>;
 	newServerFiles?: unknown[];
+	filter?: InternalSyncFilterLike | null;
 	server?: InternalSyncServerLike | null;
 	getStatus?: () => string;
 	requestSync?: () => Promise<void> | void;
@@ -88,12 +98,73 @@ export function getInternalSyncPlugin(app: App | null | undefined): InternalSync
 	return fromMap ? (fromMap as InternalSyncPluginLike) : null;
 }
 
+function inspectWatchersFileSyncAllowed(
+	sync: InternalSyncInstanceLike | null | undefined,
+	watchersFilePath: string = "_agents/slideflow_watchers.json"
+): { allowed: boolean; warning: string | null } {
+	const filter = sync?.filter;
+	if (!filter) {
+		return { allowed: true, warning: null };
+	}
+
+	const normPath = watchersFilePath.replace(/\\/g, "/").replace(/^\/+/, "");
+	const allowTypesHas = (t: string): boolean | null => {
+		if (!filter.allowTypes) return null;
+		if (filter.allowTypes instanceof Set) return filter.allowTypes.has(t);
+		if (Array.isArray(filter.allowTypes)) return filter.allowTypes.includes(t);
+		return null;
+	};
+	const isIgnoredByFolder =
+		Array.isArray(filter.ignoreFolders) &&
+		filter.ignoreFolders.some(
+			(folder) => typeof folder === "string" && normPath.startsWith(`${folder.replace(/\/+$/, "")}/`)
+		);
+
+	if (typeof filter.allowSyncFile === "function") {
+		const allowed = Boolean(filter.allowSyncFile(normPath, false));
+		if (allowed) {
+			return { allowed: true, warning: null };
+		}
+		if (isIgnoredByFolder) {
+			return {
+				allowed: false,
+				warning: `Le dossier de ${normPath} est exclu d'Obsidian Sync sur ce PC : retirez-le des dossiers exclus pour synchroniser les réveils.`,
+			};
+		}
+		if (allowTypesHas("unsupported") === false) {
+			return {
+				allowed: false,
+				warning: `Obsidian Sync ne synchronise pas ${normPath} sur ce PC : activez « Synchroniser tous les autres types de fichiers » dans Réglages → Sync.`,
+			};
+		}
+		return {
+			allowed: false,
+			warning: `Obsidian Sync exclut actuellement ${normPath} sur ce PC — vérifiez la synchronisation sélective.`,
+		};
+	}
+
+	if (isIgnoredByFolder) {
+		return {
+			allowed: false,
+			warning: `Le dossier de ${normPath} est exclu d'Obsidian Sync sur ce PC : retirez-le des dossiers exclus pour synchroniser les réveils.`,
+		};
+	}
+	if (allowTypesHas("unsupported") === false) {
+		return {
+			allowed: false,
+			warning: `Obsidian Sync ne synchronise pas ${normPath} sur ce PC : activez « Synchroniser tous les autres types de fichiers » dans Réglages → Sync.`,
+		};
+	}
+	return { allowed: true, warning: null };
+}
+
 /**
  * Pure, deterministic inspection of Obsidian Sync readiness (zero sleep, zero arbitrary delay).
  */
 export function inspectObsidianSyncGate(
 	app: App | null | undefined,
-	nowMs: number = Date.now()
+	nowMs: number = Date.now(),
+	watchersFilePath: string = "_agents/slideflow_watchers.json"
 ): ObsidianSyncGateStatus {
 	const syncPlugin = getInternalSyncPlugin(app);
 	if (!syncPlugin || syncPlugin.enabled !== true) {
@@ -104,6 +175,8 @@ export function inspectObsidianSyncGate(
 			rawStatus: "disabled",
 			syncStatusText: "",
 			pendingServerFiles: 0,
+			watchersFileSyncAllowed: true,
+			watchersFileSyncWarning: null,
 		};
 	}
 
@@ -116,8 +189,16 @@ export function inspectObsidianSyncGate(
 			rawStatus: "uninitialized",
 			syncStatusText: "",
 			pendingServerFiles: 0,
+			watchersFileSyncAllowed: true,
+			watchersFileSyncWarning: null,
 		};
 	}
+
+	const fileSyncCheck = inspectWatchersFileSyncAllowed(sync, watchersFilePath);
+	const syncFileFields = {
+		watchersFileSyncAllowed: fileSyncCheck.allowed,
+		watchersFileSyncWarning: fileSyncCheck.warning,
+	};
 
 	const rawStatus =
 		typeof sync.getStatus === "function"
@@ -145,6 +226,8 @@ export function inspectObsidianSyncGate(
 			rawStatus: "disconnected",
 			syncStatusText,
 			pendingServerFiles: 0,
+			watchersFileSyncAllowed: true,
+			watchersFileSyncWarning: null,
 		};
 	}
 
@@ -156,6 +239,7 @@ export function inspectObsidianSyncGate(
 			rawStatus: "uninitialized",
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -167,6 +251,7 @@ export function inspectObsidianSyncGate(
 			rawStatus: "paused",
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -203,6 +288,7 @@ export function inspectObsidianSyncGate(
 					rawStatus,
 					syncStatusText,
 					pendingServerFiles,
+					...syncFileFields,
 				};
 			}
 			return {
@@ -212,6 +298,7 @@ export function inspectObsidianSyncGate(
 				rawStatus: "error",
 				syncStatusText,
 				pendingServerFiles: 0,
+				...syncFileFields,
 			};
 		}
 
@@ -224,6 +311,7 @@ export function inspectObsidianSyncGate(
 			rawStatus: "error",
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -235,6 +323,7 @@ export function inspectObsidianSyncGate(
 			rawStatus: "syncing",
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -248,6 +337,7 @@ export function inspectObsidianSyncGate(
 			rawStatus,
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -261,6 +351,7 @@ export function inspectObsidianSyncGate(
 				rawStatus,
 				syncStatusText,
 				pendingServerFiles,
+				...syncFileFields,
 			};
 		}
 		if (
@@ -275,6 +366,7 @@ export function inspectObsidianSyncGate(
 				rawStatus,
 				syncStatusText,
 				pendingServerFiles,
+				...syncFileFields,
 			};
 		}
 	} else if (sync.vaultId) {
@@ -285,6 +377,7 @@ export function inspectObsidianSyncGate(
 			rawStatus,
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -296,6 +389,7 @@ export function inspectObsidianSyncGate(
 			rawStatus,
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -307,6 +401,7 @@ export function inspectObsidianSyncGate(
 			rawStatus,
 			syncStatusText,
 			pendingServerFiles,
+			...syncFileFields,
 		};
 	}
 
@@ -317,6 +412,7 @@ export function inspectObsidianSyncGate(
 		rawStatus: "synced",
 		syncStatusText: syncStatusText || "Fully synced",
 		pendingServerFiles: 0,
+		...syncFileFields,
 	};
 }
 
@@ -434,7 +530,7 @@ export class ObsidianSyncGate {
 	private emitIfChanged(): void {
 		const status = inspectObsidianSyncGate(this.app);
 		this.syncRecoveryPollState(status);
-		const sig = `${status.mode}|${status.canRun}|${status.rawStatus}|${status.syncStatusText}|${status.pendingServerFiles}`;
+		const sig = `${status.mode}|${status.canRun}|${status.rawStatus}|${status.syncStatusText}|${status.pendingServerFiles}|${status.watchersFileSyncAllowed}|${status.watchersFileSyncWarning || ""}`;
 		if (sig === this.lastSignature) return;
 		this.lastSignature = sig;
 		for (const fn of this.listeners) {
