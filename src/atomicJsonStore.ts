@@ -50,6 +50,7 @@ function staleLockReason(lockPath: string): string | null {
 		st = fs.statSync(lockPath);
 	} catch (err: any) {
 		if (err?.code === "ENOENT") return "vanished";
+		if (TRANSIENT_FS_CODES.has(err?.code)) return null;
 		throw err;
 	}
 	const age = Date.now() - st.mtimeMs;

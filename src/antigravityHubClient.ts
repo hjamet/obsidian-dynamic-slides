@@ -681,6 +681,12 @@ export async function monitorHubConversation(
 				continue;
 			}
 
+			// In reactive Orchestrator mode, require 2 consecutive idle polls (~5s) after
+			// shouldStayAliveWhileIdle() returns false so a brief wakeup gap never auto-closes early.
+			if (options.shouldStayAliveWhileIdle && idleConfirmCount < 2) {
+				continue;
+			}
+
 			// If transcript hasn't flushed yet on the very first instant after creation, wait 1 extra tick
 			if (!progress.hasAgentResponse && idleConfirmCount < 2) {
 				continue;

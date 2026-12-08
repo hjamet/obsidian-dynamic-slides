@@ -32,13 +32,17 @@ export function isPidAlive(pid: number | null | undefined): boolean {
 	}
 }
 
-export const DREAM_INBOX_SENTINEL_VERSION = "2.19.0";
+export const DREAM_INBOX_SENTINEL_VERSION = "2.29.1";
 export const DREAM_INBOX_ORCHESTRATOR_MODEL = "Gemini 4 Neon (XHigh)";
 export const DREAM_INBOX_QUEUE_FILENAME = "_dream_inbox_queue.json";
 export const DREAM_INBOX_SENTINEL_FILENAME = "dream_inbox_sentinel.py";
 
 const LOCK_TIMEOUT_MS = 6_000;
 const LOCK_STALE_MS = 15_000;
+const LOCK_DEAD_PID_GRACE_MS = 1_000;
+const LOCK_UNLINK_MAX_ATTEMPTS = 12;
+const SNAPSHOT_READ_MAX_ATTEMPTS = 6;
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const ORCHESTRATOR_STARTUP_GRACE_MS = 90_000;
 const ORCHESTRATOR_WAKE_GRACE_MS = 90_000;
 const MAX_RETAINED_FINISHED_ITEMS = 50;
@@ -116,6 +120,47 @@ function busySleepMs(ms: number): void {
 	}
 }
 
+function unlinkLockWithRetrySync(lockPath: string): void {
+	for (let attempt = 1; attempt <= LOCK_UNLINK_MAX_ATTEMPTS; attempt++) {
+		try {
+			fs.unlinkSync(lockPath);
+			return;
+		} catch (err: any) {
+			if (err?.code === "ENOENT") return;
+			if (!TRANSIENT_FS_CODES.has(err?.code) || attempt >= LOCK_UNLINK_MAX_ATTEMPTS) {
+				return;
+			}
+			busySleepMs(Math.min(50, 10 * attempt));
+		}
+	}
+}
+
+function isQueueLockStale(lockPath: string): "vanished" | "stale" | "held" {
+	let st: fs.Stats;
+	try {
+		st = fs.statSync(lockPath);
+	} catch (err: any) {
+		if (err?.code === "ENOENT") return "vanished";
+		if (TRANSIENT_FS_CODES.has(err?.code)) return "held";
+		throw err;
+	}
+	const age = Date.now() - st.mtimeMs;
+	if (age > LOCK_STALE_MS) return "stale";
+	if (age > LOCK_DEAD_PID_GRACE_MS) {
+		try {
+			const raw = fs.readFileSync(lockPath, "utf8").trim();
+			const pid = Number.parseInt(raw.split(/\s+/)[0] || "", 10);
+			if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) {
+				return "stale";
+			}
+		} catch (err: any) {
+			if (err?.code === "ENOENT") return "vanished";
+			if (TRANSIENT_FS_CODES.has(err?.code)) return "held";
+		}
+	}
+	return "held";
+}
+
 function withQueueLock<T>(queuePath: string, fn: () => T): T {
 	const dir = path.dirname(queuePath);
 	if (!fs.existsSync(dir)) {
@@ -125,24 +170,29 @@ function withQueueLock<T>(queuePath: string, fn: () => T): T {
 	const deadline = Date.now() + LOCK_TIMEOUT_MS;
 	let fd: number | null = null;
 
-	while (true) {
+	while (fd === null) {
 		try {
 			fd = fs.openSync(lockPath, "wx");
-			fs.writeFileSync(fd, `${process.pid} ${Date.now()}`, "utf8");
-			break;
 		} catch (err: any) {
-			if (err && err.code !== "EEXIST") {
+			const isExist = err?.code === "EEXIST";
+			const isTransient = TRANSIENT_FS_CODES.has(err?.code);
+			if (!isExist && !isTransient) {
 				throw err;
 			}
-			try {
-				const st = fs.statSync(lockPath);
-				if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-					fs.unlinkSync(lockPath);
-					continue;
+			if (isExist) {
+				const lockState = isQueueLockStale(lockPath);
+				if (lockState === "vanished") {
+					if (Date.now() < deadline) continue;
+				} else if (lockState === "stale") {
+					try {
+						fs.unlinkSync(lockPath);
+					} catch (unlinkErr: any) {
+						if (unlinkErr?.code !== "ENOENT" && !TRANSIENT_FS_CODES.has(unlinkErr?.code)) {
+							throw unlinkErr;
+						}
+					}
+					if (Date.now() < deadline) continue;
 				}
-			} catch {
-				// Lock disappeared concurrently; retry immediately
-				continue;
 			}
 			if (Date.now() >= deadline) {
 				throw new Error(
@@ -153,21 +203,22 @@ function withQueueLock<T>(queuePath: string, fn: () => T): T {
 		}
 	}
 
+	// Close the lock fd IMMEDIATELY after stamping PID/timestamp so Windows NTFS does not hold
+	// an open handle across `fn()` (prevents STATUS_DELETE_PENDING / EPERM contention).
 	try {
-		return fn();
+		fs.writeSync(fd, `${process.pid} ${Date.now()}`, null, "utf8");
 	} finally {
-		if (fd !== null) {
-			try {
-				fs.closeSync(fd);
-			} catch {
-				// ignore
-			}
-		}
 		try {
-			fs.unlinkSync(lockPath);
+			fs.closeSync(fd);
 		} catch {
 			// ignore
 		}
+	}
+
+	try {
+		return fn();
+	} finally {
+		unlinkLockWithRetrySync(lockPath);
 	}
 }
 
@@ -254,12 +305,33 @@ function writeQueueStateUnlocked(queuePath: string, state: DreamInboxQueueState)
 	throw lastErr || new Error(`Échec écriture atomique de la file Dream_Inbox : ${queuePath}`);
 }
 
+/**
+ * Lock-free atomic snapshot read (both TS & Python writers replace `_dream_inbox_queue.json`
+ * atomically via `.tmp` + rename), avoiding unnecessary `.lock` contention on every 2.5s poll
+ * and UI render while retrying briefly on transient Windows rename handles.
+ */
 export function readDreamInboxQueueSnapshot(archiveDir: string): DreamInboxQueueState {
 	const queuePath = getDreamInboxQueuePath(archiveDir);
 	if (!fs.existsSync(queuePath)) {
 		return emptyQueueState();
 	}
-	return withQueueLock(queuePath, () => readQueueStateUnlocked(queuePath));
+	let lastErr: any = null;
+	for (let attempt = 1; attempt <= SNAPSHOT_READ_MAX_ATTEMPTS; attempt++) {
+		try {
+			return readQueueStateUnlocked(queuePath);
+		} catch (err: any) {
+			if (err?.code === "ENOENT") {
+				return emptyQueueState();
+			}
+			const transient = err instanceof SyntaxError || TRANSIENT_FS_CODES.has(err?.code);
+			if (!transient || attempt >= SNAPSHOT_READ_MAX_ATTEMPTS) {
+				throw err;
+			}
+			lastErr = err;
+			busySleepMs(Math.min(80, 20 * attempt));
+		}
+	}
+	throw lastErr || new Error(`Lecture snapshot file Dream_Inbox impossible : ${queuePath}`);
 }
 
 export function enqueueDreamInboxDocument(
@@ -331,12 +403,23 @@ export function isOrchestratorRecordExpectingWakeup(
 			return true;
 		}
 	}
+	// If sentinel exited unexpectedly (e.g. transient crash) while activeOrchestrator is still
+	// registered (not cleared by `close`), preserve the exact same wake grace window from its last
+	// heartbeat so Antigravity can wake the Orchestrator to relaunch `wait` or close cleanly.
+	if (rec.state === "watching" && rec.sentinelHeartbeatAt) {
+		const hbMs = new Date(rec.sentinelHeartbeatAt).getTime();
+		if (!isNaN(hbMs) && nowMs - hbMs < ORCHESTRATOR_WAKE_GRACE_MS) {
+			return true;
+		}
+	}
 	return false;
 }
 
 /**
  * Used by `monitorHubConversation` (`shouldStayAliveWhileIdle`): returns true ONLY while
  * this exact orchestrator is still registered as active and waiting on its sentinel / subagents.
+ * On transient FS/read errors, fails safe (`true`) so a brief NTFS glitch never falsely kills
+ * an active Orchestrator.
  */
 export function isOrchestratorExpectingWakeup(
 	archiveDir: string,
@@ -350,8 +433,12 @@ export function isOrchestratorExpectingWakeup(
 			return false;
 		}
 		return isOrchestratorRecordExpectingWakeup(rec);
-	} catch {
-		return false;
+	} catch (err) {
+		console.warn(
+			"[SlideFlow DreamInboxQueue] Transient error checking orchestrator wakeup state (keeping alive):",
+			err
+		);
+		return true;
 	}
 }
 
@@ -678,6 +765,9 @@ from typing import Any, Dict, Iterator, List, Optional
 
 LOCK_TIMEOUT_S = 6.0
 LOCK_STALE_S = 15.0
+LOCK_DEAD_PID_GRACE_S = 1.0
+LOCK_UNLINK_MAX_ATTEMPTS = 12
+READ_MAX_ATTEMPTS = 6
 MAX_RETAINED_FINISHED = 50
 
 
@@ -691,16 +781,26 @@ def is_pid_alive(pid: Optional[int]) -> bool:
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32
+            ERROR_ACCESS_DENIED = 5
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
-                return False
-            exit_code = ctypes.c_ulong()
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            kernel32.CloseHandle(handle)
-            return bool(ok) and exit_code.value == STILL_ACTIVE
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = wintypes.DWORD()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -714,42 +814,74 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
+def _unlink_lock_with_retry(lock_path: Path) -> None:
+    for attempt in range(LOCK_UNLINK_MAX_ATTEMPTS):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt + 1 >= LOCK_UNLINK_MAX_ATTEMPTS:
+                return
+            time.sleep(min(0.05, 0.01 * (attempt + 1)))
+        except OSError:
+            return
+
+
 @contextmanager
 def queue_lock(queue_path: Path) -> Iterator[None]:
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(f"{queue_path}.lock")
     deadline = time.monotonic() + LOCK_TIMEOUT_S
-    fd: Optional[int] = None
 
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            os.write(fd, f"{os.getpid()} {int(time.time() * 1000)}".encode("ascii"))
+            try:
+                os.write(fd, f"{os.getpid()} {int(time.time() * 1000)}".encode("ascii"))
+            finally:
+                # Close immediately so Windows NTFS does not hold an open handle during yield
+                os.close(fd)
             break
         except FileExistsError:
             try:
-                age = time.time() - lock_path.stat().st_mtime
-                if age > LOCK_STALE_S:
-                    lock_path.unlink(missing_ok=True)
+                st = lock_path.stat()
+                age = time.time() - st.st_mtime
+                stale = age > LOCK_STALE_S
+                if not stale and age > LOCK_DEAD_PID_GRACE_S:
+                    try:
+                        txt = lock_path.read_text(encoding="ascii", errors="ignore").strip()
+                        pid_tok = (txt.split() or [""])[0]
+                        if pid_tok.isdigit() and not is_pid_alive(int(pid_tok)):
+                            stale = True
+                    except OSError:
+                        pass
+                if stale:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if time.monotonic() < deadline:
+                        continue
+            except FileNotFoundError:
+                if time.monotonic() < deadline:
                     continue
-            except OSError:
-                continue
+            except PermissionError:
+                # Transient Windows NTFS contention / STATUS_DELETE_PENDING
+                pass
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timeout waiting for Dream_Inbox queue lock: {lock_path}")
+            time.sleep(0.02)
+        except PermissionError:
+            # Windows NTFS returns PermissionError (Errno 13) during STATUS_DELETE_PENDING
+            # when another process just unlinked the lock file concurrently.
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timeout (PermissionError) waiting for Dream_Inbox queue lock: {lock_path}")
             time.sleep(0.02)
 
     try:
         yield
     finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _unlink_lock_with_retry(lock_path)
 
 
 def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
@@ -760,23 +892,39 @@ def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
             "lastClosedOrchestrator": None,
             "items": [],
         }
-    raw = queue_path.read_text(encoding="utf-8").strip()
-    if not raw:
-        return {
-            "version": 1,
-            "activeOrchestrator": None,
-            "lastClosedOrchestrator": None,
-            "items": [],
-        }
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Corrupted Dream_Inbox queue JSON (dict expected): {queue_path}")
-    return {
-        "version": 1,
-        "activeOrchestrator": parsed.get("activeOrchestrator") if isinstance(parsed.get("activeOrchestrator"), dict) else None,
-        "lastClosedOrchestrator": parsed.get("lastClosedOrchestrator") if isinstance(parsed.get("lastClosedOrchestrator"), dict) else None,
-        "items": parsed.get("items") if isinstance(parsed.get("items"), list) else [],
-    }
+    last_err: Optional[Exception] = None
+    for attempt in range(READ_MAX_ATTEMPTS):
+        try:
+            raw = queue_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return {
+                    "version": 1,
+                    "activeOrchestrator": None,
+                    "lastClosedOrchestrator": None,
+                    "items": [],
+                }
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Corrupted Dream_Inbox queue JSON (dict expected): {queue_path}")
+            return {
+                "version": 1,
+                "activeOrchestrator": parsed.get("activeOrchestrator") if isinstance(parsed.get("activeOrchestrator"), dict) else None,
+                "lastClosedOrchestrator": parsed.get("lastClosedOrchestrator") if isinstance(parsed.get("lastClosedOrchestrator"), dict) else None,
+                "items": parsed.get("items") if isinstance(parsed.get("items"), list) else [],
+            }
+        except FileNotFoundError:
+            return {
+                "version": 1,
+                "activeOrchestrator": None,
+                "lastClosedOrchestrator": None,
+                "items": [],
+            }
+        except (PermissionError, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt + 1 >= READ_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(0.08, 0.02 * (attempt + 1)))
+    raise last_err or RuntimeError(f"Failed reading Dream_Inbox queue: {queue_path}")
 
 
 def prune_finished_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
