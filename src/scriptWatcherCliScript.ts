@@ -11,7 +11,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
-export const SCRIPT_WATCHER_CLI_VERSION = "2.29.0";
+export const SCRIPT_WATCHER_CLI_VERSION = "2.29.2";
 export const SCRIPT_WATCHER_CLI_FILENAME = "slideflow_watcher_cli.py";
 
 export const SCRIPT_WATCHER_CLI_SOURCE = `#!/usr/bin/env python3
@@ -32,6 +32,10 @@ Invariants:
 - Embeds script source directly inside \`_agents/slideflow_watchers.json\` by default so Obsidian Sync
   propagates script updates across all PCs automatically (when "Sync all other types" is enabled).
 - Preserves \`activeRun\` when an active agent updates/improves its own watcher before finishing.
+- ANTI-FALSE-WAKEUP RULE: if an agent is woken up when there is nothing to do, it MUST diagnose
+  the root cause (via \`get <key>\` + trigger output), fix the watcher script/thresholds/state/host
+  filter/safety horizon via \`upsert\` (or \`pause\`/\`remove\`), and verify the fixed script exits 0
+  locally so the false wake-up cannot recur.
 - Fail-Fast: invalid arguments, invalid frontmatter, missing script files, corrupted JSON, or lock
   timeouts always exit != 0.
 """

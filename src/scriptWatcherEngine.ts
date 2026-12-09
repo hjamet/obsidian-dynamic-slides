@@ -11,7 +11,9 @@
  * 4. Strictly invisible script execution on Windows (`shell: false`, `windowsHide: true`,
  *    `detached: false`, direct `python.exe` / `node.exe` / `powershell.exe -WindowStyle Hidden`).
  * 5. Any non-zero exit code, spawn failure, or script timeout wakes the agent in `/one-shot` mode
- *    with the exact error & output so the agent fixes bugs in its own script directly.
+ *    with the exact error & output AND an explicit anti-false-wakeup directive: whenever an agent
+ *    realizes it was woken for nothing (nothing to do), it MUST diagnose the root cause and fix
+ *    the watcher script (and verify it exits 0 locally) so the false wake-up cannot recur.
  * 6. Safety wake deadline (`safetyWakeAt`): prevents a silently broken script (always exit 0) from
  *    putting a project to sleep indefinitely.
  * 7. Strict anti-reentrancy + Cross-PC lease (`activeRun` with 90s heartbeat / 6 min TTL): while
@@ -1336,7 +1338,7 @@ export function buildScriptWatcherWakePrompt(params: {
 	if (triggerReason === "safety_timeout") {
 		triggerBlock = [
 			`- Motif : **Garde-fou temporel de sécurité atteint** (échéance : ${watcher.safetyWakeAt || "non renseignée"}).`,
-			`- Le script de veille a renvoyé \`exit 0\` sans jamais déclencher avant cette échéance. Vérifie s'il est encore pertinent, s'il comporte un bug silencieux qui l'empêche de sortir en code non nul, ou prolonge l'échéance via \`--safety-hours\`.`,
+			`- Le script de veille a renvoyé \`exit 0\` sans jamais déclencher avant cette échéance. Vérifie s'il est encore pertinent, s'il comporte un bug silencieux qui l'empêche de sortir en code non nul, ou — **si tu constates que tu as été réveillé pour rien (rien à faire)** — applique la règle anti-faux-réveils ci-dessous : identifie pourquoi ce garde-fou a déclenché à tort et ajuste l'horizon (\`--safety-hours\` / \`--safety-at\`), corrige le script, ou mets le watcher en pause / supprime-le.`,
 		].join("\n");
 	} else if (triggerReason === "manual") {
 		triggerBlock = `- Motif : **Déclenchement manuel depuis SlideFlow** par Henri sur ${params.currentHost}.`;
@@ -1347,7 +1349,7 @@ export function buildScriptWatcherWakePrompt(params: {
 				: "N/A (erreur de lancement / timeout)";
 		const parts = [
 			`- Motif : **${triggerReason === "script_error" ? "Erreur d'exécution / timeout du script" : "Code de retour non nul du script"}** (code : \`${codeLabel}\`, durée : ${execution ? `${execution.durationMs} ms` : "N/A"}).`,
-			`- Rappel important : tout code de retour non nul ou erreur te réveille volontairement (y compris un bug dans le script lui-même). Si tu réalises que ce réveil provient d'un bug dans ton script de veille, corrige-le immédiatement via la commande CLI ci-dessous.`,
+			`- Rappel important : tout code de retour non nul ou erreur te réveille volontairement (y compris un bug ou une condition mal calibrée dans le script). **Si tu constates que tu as été réveillé pour rien (rien à faire)**, applique impérativement la règle anti-faux-réveils ci-dessous : identifie la cause racine exacte et corrige le script pour ne plus être réveillé inutilement à l'avenir.`,
 		];
 		if (execution?.spawnError) {
 			parts.push(`- Erreur système : ${execution.spawnError}`);
@@ -1366,6 +1368,11 @@ export function buildScriptWatcherWakePrompt(params: {
 	const handoffBlock = watcher.handoffMessage.trim()
 		? `\`\`\`text\n${watcher.handoffMessage.trim()}\n\`\`\``
 		: "_(Aucun message de relais laissé par l'agent précédent.)_";
+	const scriptSourceLine = watcher.scriptContent.trim()
+		? `- Source du script : embarquée dans \`_agents/slideflow_watchers.json\` (runtime \`${watcher.runtime}\`, inspectable via \`get ${watcher.key}\`)`
+		: watcher.scriptPath
+			? `- Source du script : fichier externe \`${watcher.scriptPath}\` (runtime \`${watcher.runtime}\`)`
+			: `- Source du script : *(manquante — runtime \`${watcher.runtime}\`)*`;
 
 	const lines = [
 		`/one-shot`,
@@ -1375,6 +1382,7 @@ export function buildScriptWatcherWakePrompt(params: {
 		watcher.notePath
 			? `- Note Maîtresse cible : \`${masterNoteAbsPath}\` (\`${watcher.notePath}\`)`
 			: `- Note Maîtresse cible : *(non spécifiée dans le watcher)*`,
+		scriptSourceLine,
 		``,
 		`## 1. Déclencheur du réveil`,
 		triggerBlock,
@@ -1382,16 +1390,21 @@ export function buildScriptWatcherWakePrompt(params: {
 		`## 2. Message de relais du dernier agent (${prevAt} · PC \`${prevHost}\`)`,
 		handoffBlock,
 		``,
-		`## 3. Protocole obligatoire (/one-shot, Notes Obsidian, Mise à jour du Watcher & Clôture)`,
+		`## 3. Protocole obligatoire (/one-shot, Anti-Faux-Réveils, Notes Obsidian, Mise à jour du Watcher & Clôture)`,
 		`1. **Applique intégralement le skill \`/one-shot\`** (\`${oneShotSkillPath}\`) en totale autonomie (zéro \`ask_question\`).`,
-		`2. **Anti-réentrance active** : tant que ta session tourne, SlideFlow maintient ce watcher en pause (aucune relance parallèle). Le verrou sera libéré automatiquement à la fin de ta session.`,
-		`3. **Mettre à jour, corriger ou supprimer le watcher avant de terminer** (unicité stricte garantie : 1 seul watcher par projet/note, script embarqué synchronisé Multi-PC) :`,
+		`2. **Règle impérative anti-faux-réveils (si tu as été réveillé pour rien)** : si, après vérification, tu constates qu'il n'y avait **rien à faire** (faux positif, événement déjà traité non dédupliqué, condition/seuil mal calibré, état obsolète, bug ou erreur transitoire du script, ciblage PC inadapté ou garde-fou \`safetyWakeAt\` trop court), **ne te contente JAMAIS de terminer sans corriger** :`,
+		`   - **Diagnostique la cause racine exacte** en inspectant la sortie ci-dessus et le script actuellement enregistré (\`python ${JSON.stringify(params.cliScriptPath)} get ${JSON.stringify(watcher.key)}\`${watcher.scriptPath ? ` ou \`${watcher.scriptPath}\`` : ""}) pour comprendre précisément pourquoi le script t'a réveillé à tort.`,
+		`   - **Corrige durablement le script de veille** (sa logique, sa déduplication/mémoire d'état, ses seuils, son ciblage hôte ou son horizon \`--safety-hours\` — voire \`pause\` / \`remove\` si la surveillance n'a plus lieu d'être), enregistre la correction via \`upsert\` ci-dessous et **exécute le script corrigé localement pour vérifier qu'il renvoie bien \`exit 0\` dans l'état actuel**, afin de ne plus jamais te réveiller pour rien à l'avenir.`,
+		`3. **Anti-réentrance active** : tant que ta session tourne, SlideFlow maintient ce watcher en pause (aucune relance parallèle). Le verrou sera libéré automatiquement à la fin de ta session.`,
+		`4. **Inspecter, mettre à jour, corriger ou supprimer le watcher avant de terminer** (unicité stricte garantie : 1 seul watcher par projet/note, script embarqué synchronisé Multi-PC) :`,
+		`   - Inspecter la configuration et le script source actuellement enregistrés :`,
+		`     \`python ${JSON.stringify(params.cliScriptPath)} get ${JSON.stringify(watcher.key)}\``,
 		`   - Mettre à jour le script, le message de relais et le garde-fou (fréquence par défaut : **15 min** — **recommandation stricte de sobriété : toujours rester sur 15 min tant que cela suffit** et ne surcharger via \`--interval-min <N>\` ou frontmatter \`# --- / # interval_min: <N> / # ---\` qu'en cas de besoin réel justifié ; ciblage d'un autre PC possible via \`--exclude-host self\` ou \`--target-host <host>\`) :`,
 		`     \`python ${JSON.stringify(params.cliScriptPath)} upsert --key ${JSON.stringify(watcher.key)} --label ${JSON.stringify(watcher.label)}${watcher.notePath ? ` --note ${JSON.stringify(watcher.notePath)}` : ""} --runtime ${watcher.runtime} --script-file "<chemin_script>" --handoff "<nouvelles instructions pour le prochain réveil>" --safety-hours 24\``,
 		`   - Mettre en pause ou supprimer si la surveillance est terminée :`,
 		`     \`python ${JSON.stringify(params.cliScriptPath)} pause ${JSON.stringify(watcher.key)}\` ou \`python ${JSON.stringify(params.cliScriptPath)} remove ${JSON.stringify(watcher.key)}\``,
-		`4. **Mets obligatoirement à jour la Note Maîtresse Obsidian** (et ses sous-notes / section \`## 🚀 Quelles Sont les Prochaines Étapes ?\` en \`- [ ] 🚨 / ⚠️ / 🔵\`, et fiche partagée \`/briefing\` si existante).`,
-		`5. **Exécute obligatoirement la clôture Project Memory** (si ce watcher correspond à un projet actif suivi) :`,
+		`5. **Mets obligatoirement à jour la Note Maîtresse Obsidian** (et ses sous-notes / section \`## 🚀 Quelles Sont les Prochaines Étapes ?\` en \`- [ ] 🚨 / ⚠️ / 🔵\`, et fiche partagée \`/briefing\` si existante).`,
+		`6. **Exécute obligatoirement la clôture Project Memory** (si ce watcher correspond à un projet actif suivi) :`,
 		`   \`python ${JSON.stringify(projectMemoryCliPath)} feedback ${JSON.stringify(watcher.label)} <action> --transcript auto --keep-diff\``,
 	];
 
