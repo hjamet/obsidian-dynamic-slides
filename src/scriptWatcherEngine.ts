@@ -11,14 +11,21 @@
  * 4. Strictly invisible script execution on Windows (`shell: false`, `windowsHide: true`,
  *    `detached: false`, direct `python.exe` / `node.exe` / `powershell.exe -WindowStyle Hidden`).
  * 5. Any non-zero exit code, spawn failure, or script timeout wakes the agent in `/one-shot` mode
- *    with the exact error & output AND an explicit anti-false-wakeup directive: whenever an agent
- *    realizes it was woken for nothing (nothing to do), it MUST diagnose the root cause and fix
- *    the watcher script (and verify it exits 0 locally) so the false wake-up cannot recur.
+ *    with the exact error & output AND a nuanced anti-false-wakeup directive: whenever an agent
+ *    realizes there was nothing to do, it diagnoses the trigger to distinguish (a) a genuine false
+ *    positive or logic bug (must fix the script/config and verify exit 0 locally) from (b) a
+ *    healthy script (normal anti-silence `safety_timeout` or legitimate event resolved in the
+ *    meantime — never alter a healthy script and never over-filter or swallow real errors).
  * 6. Safety wake deadline (`safetyWakeAt`): prevents a silently broken script (always exit 0) from
  *    putting a project to sleep indefinitely.
  * 7. Strict anti-reentrancy + Cross-PC lease (`activeRun` with 90s heartbeat / 6 min TTL): while
  *    an agent is running for a watcher (locally or on another PC), SlideFlow pauses that watcher
  *    and never runs its script or spawns parallel agents.
+ * 8. Default same-conversation reuse per host (`conversationsByHost`): when the watcher's previous
+ *    conversation is found on the same PC (idle, unarchived, same project & model), SlideFlow
+ *    resumes it automatically via `agentapi send-message` (Hub) or `agy --conversation` (CLI),
+ *    rotating to a fresh conversation automatically only when it grows too long (`> 80` LLM turns
+ *    per `token_telemetry_cli.py`, or `>= 2` Antigravity auto-compactions).
  */
 
 import { App } from "obsidian";
@@ -79,6 +86,14 @@ export interface ScriptWatcherActiveRun {
 	triggerReason: ScriptWatcherTriggerReason;
 }
 
+export interface ScriptWatcherHostConversation {
+	conversationId: string;
+	backendMode: "hub" | "cli";
+	model: string;
+	updatedAt: string;
+	wakeCount: number;
+}
+
 export interface ScriptWatcherEntry {
 	key: string;
 	label: string;
@@ -91,6 +106,9 @@ export interface ScriptWatcherEntry {
 	cwd: string;
 	handoffMessage: string;
 	model: string;
+	reuseConversation?: boolean;
+	conversationsByHost?: Record<string, ScriptWatcherHostConversation>;
+	lastConversationRotatedReason?: string | null;
 	checkIntervalMin?: number | null;
 	targetHosts?: string[];
 	excludeHosts?: string[];
@@ -156,6 +174,8 @@ export interface ScriptWatcherEngineConfig {
 	pollIntervalMin: number;
 	defaultTimeoutSec: number;
 	defaultSafetyHours: number;
+	reuseConversationByDefault: boolean;
+	maxTurnsBeforeRotate: number;
 }
 
 export interface ScriptWatcherLaunchInput {
@@ -166,6 +186,9 @@ export interface ScriptWatcherLaunchInput {
 	execution: ScriptExecutionResult | null;
 	prompt: string;
 	modelLabel: string;
+	reuseConversation: boolean;
+	maxTurnsBeforeRotate: number;
+	hostConversation: ScriptWatcherHostConversation | null;
 }
 
 export interface ScriptWatcherLaunchResult {
@@ -173,6 +196,9 @@ export interface ScriptWatcherLaunchResult {
 	conversationId: string | null;
 	pid: number | null;
 	backendMode: "hub" | "cli";
+	reusedConversation?: boolean;
+	wakeCount?: number;
+	rotatedReason?: string | null;
 }
 
 export type ScriptWatcherEngineStatus =
@@ -187,6 +213,8 @@ export interface ScriptWatcherEngineSnapshot {
 	status: ScriptWatcherEngineStatus;
 	statusDetail: string;
 	pollIntervalMin: number;
+	reuseConversationByDefault: boolean;
+	maxTurnsBeforeRotate: number;
 	syncGate: ObsidianSyncGateStatus;
 	lastCheckAt: string | null;
 	nextCheckAt: string | null;
@@ -320,6 +348,7 @@ export interface ScriptFrontmatterParseResult {
 	intervalMin: number | null;
 	targetHosts: string[] | null;
 	excludeHosts: string[] | null;
+	reuseConversation: boolean | null;
 	error: string | null;
 }
 
@@ -346,6 +375,33 @@ const FRONTMATTER_EXCLUDE_HOST_KEYS = new Set([
 	"slideflow_exclude_hosts",
 	"slideflow_exclude_host",
 ]);
+const FRONTMATTER_REUSE_CONV_KEYS = new Set([
+	"reuse_conversation",
+	"reuse_conv",
+	"slideflow_reuse_conversation",
+]);
+
+function parseBooleanValue(raw: string): { value: boolean | null; error: string | null } {
+	const cleaned = (raw || "")
+		.trim()
+		.replace(/^["']/, "")
+		.replace(/["']$/, "")
+		.trim()
+		.toLowerCase();
+	if (cleaned === "true" || cleaned === "1" || cleaned === "yes" || cleaned === "on") {
+		return { value: true, error: null };
+	}
+	if (cleaned === "false" || cleaned === "0" || cleaned === "no" || cleaned === "off") {
+		return { value: false, error: null };
+	}
+	if (!cleaned || cleaned === "default" || cleaned === "auto") {
+		return { value: null, error: null };
+	}
+	return {
+		value: null,
+		error: `Valeur booléenne invalide (« ${raw} » : attendu true/false).`,
+	};
+}
 
 /**
  * Parses optional SlideFlow metadata from a script's header / frontmatter:
@@ -365,6 +421,7 @@ export function parseScriptWatcherFrontmatter(scriptContent: string): ScriptFron
 		intervalMin: null,
 		targetHosts: null,
 		excludeHosts: null,
+		reuseConversation: null,
 		error: null,
 	};
 	if (!scriptContent || !scriptContent.trim()) return result;
@@ -387,6 +444,16 @@ export function parseScriptWatcherFrontmatter(scriptContent: string): ScriptFron
 				return false;
 			}
 			result.intervalMin = parsed.value;
+			return true;
+		}
+		if (FRONTMATTER_REUSE_CONV_KEYS.has(key)) {
+			activeListKey = null;
+			const parsed = parseBooleanValue(val);
+			if (parsed.error) {
+				result.error = `Frontmatter du script (${rawKey}) : ${parsed.error}`;
+				return false;
+			}
+			result.reuseConversation = parsed.value;
 			return true;
 		}
 		if (FRONTMATTER_TARGET_HOST_KEYS.has(key)) {
@@ -543,6 +610,11 @@ export function parseScriptWatcherFrontmatter(scriptContent: string): ScriptFron
 			if (!applyKeyValue("exclude_hosts", singleExclude[1])) return result;
 			continue;
 		}
+		const singleReuse = cleaned.match(/^@?slideflow[-_ ]?reuse[-_ ]?conv(?:ersation)?\s*[:=]\s*(.+)$/i);
+		if (singleReuse) {
+			if (!applyKeyValue("reuse_conversation", singleReuse[1])) return result;
+			continue;
+		}
 		const compact = cleaned.match(/^@?slideflow\s*:\s*(.+)$/i);
 		if (compact) {
 			const pairs = compact[1].split(/[;,]/);
@@ -561,17 +633,19 @@ export interface EffectiveWatcherMeta {
 	hasCustomInterval: boolean;
 	targetHosts: string[];
 	excludeHosts: string[];
+	reuseConversation: boolean;
 	frontmatterError: string | null;
 }
 
 /**
  * Resolves a watcher's effective check interval (explicit JSON override > script frontmatter >
- * global default 15 min) and host targeting rules (`targetHosts` / `excludeHosts`).
+ * global default 15 min), conversation reuse preference (default true), and host targeting rules.
  */
 export function resolveWatcherEffectiveMeta(
 	entry: ScriptWatcherEntry,
 	defaultPollMin: number,
-	vaultBasePath?: string
+	vaultBasePath?: string,
+	defaultReuseConversation: boolean = true
 ): EffectiveWatcherMeta {
 	const safeDefault = Math.max(
 		MIN_SCRIPT_WATCHER_INTERVAL_MIN,
@@ -616,12 +690,19 @@ export function resolveWatcherEffectiveMeta(
 		entry.excludeHosts && entry.excludeHosts.length > 0
 			? normalizeHostList(entry.excludeHosts)
 			: fm.excludeHosts || [];
+	const reuseConversation =
+		typeof entry.reuseConversation === "boolean"
+			? entry.reuseConversation
+			: fm.reuseConversation !== null
+				? fm.reuseConversation
+				: defaultReuseConversation;
 
 	return {
 		intervalMin,
 		hasCustomInterval: chosenOverride !== null && chosenOverride !== safeDefault,
 		targetHosts,
 		excludeHosts,
+		reuseConversation,
 		frontmatterError: fm.error,
 	};
 }
@@ -684,6 +765,29 @@ export function resolvePortablePath(rawPath: string, vaultBasePath: string): str
 	return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(vaultBasePath, expanded);
 }
 
+function normalizeConversationsByHost(
+	raw: Record<string, any>
+): Record<string, ScriptWatcherHostConversation> {
+	const out: Record<string, ScriptWatcherHostConversation> = {};
+	for (const [host, rec] of Object.entries(raw || {})) {
+		const cleanHost = (host || "").trim();
+		if (!cleanHost || !rec || typeof rec !== "object") continue;
+		const convId = typeof rec.conversationId === "string" ? rec.conversationId.trim() : "";
+		if (!convId) continue;
+		out[cleanHost] = {
+			conversationId: convId,
+			backendMode: rec.backendMode === "cli" ? "cli" : "hub",
+			model: typeof rec.model === "string" ? rec.model.trim() : "",
+			updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+			wakeCount:
+				typeof rec.wakeCount === "number" && Number.isFinite(rec.wakeCount) && rec.wakeCount >= 1
+					? Math.round(rec.wakeCount)
+					: 1,
+		};
+	}
+	return out;
+}
+
 /**
  * Enforces the 1-watcher-per-note/project invariant even if `_agents/slideflow_watchers.json`
  * was manually edited. When two entries share the same `notePath`, keeps the most recently updated.
@@ -721,6 +825,16 @@ export function deduplicateWatchersMap(
 			cwd: typeof entry.cwd === "string" ? entry.cwd.trim() : "",
 			handoffMessage: typeof entry.handoffMessage === "string" ? entry.handoffMessage : "",
 			model: typeof entry.model === "string" ? entry.model.trim() : "",
+			reuseConversation:
+				typeof entry.reuseConversation === "boolean" ? entry.reuseConversation : undefined,
+			conversationsByHost:
+				entry.conversationsByHost && typeof entry.conversationsByHost === "object"
+					? normalizeConversationsByHost(entry.conversationsByHost)
+					: undefined,
+			lastConversationRotatedReason:
+				typeof entry.lastConversationRotatedReason === "string"
+					? entry.lastConversationRotatedReason
+					: null,
 			checkIntervalMin:
 				typeof entry.checkIntervalMin === "number" &&
 				Number.isFinite(entry.checkIntervalMin) &&
@@ -1338,7 +1452,7 @@ export function buildScriptWatcherWakePrompt(params: {
 	if (triggerReason === "safety_timeout") {
 		triggerBlock = [
 			`- Motif : **Garde-fou temporel de sécurité atteint** (échéance : ${watcher.safetyWakeAt || "non renseignée"}).`,
-			`- Le script de veille a renvoyé \`exit 0\` sans jamais déclencher avant cette échéance. Vérifie s'il est encore pertinent, s'il comporte un bug silencieux qui l'empêche de sortir en code non nul, ou — **si tu constates que tu as été réveillé pour rien (rien à faire)** — applique la règle anti-faux-réveils ci-dessous : identifie pourquoi ce garde-fou a déclenché à tort et ajuste l'horizon (\`--safety-hours\` / \`--safety-at\`), corrige le script, ou mets le watcher en pause / supprime-le.`,
+			`- Le script de veille a renvoyé \`exit 0\` sans déclencher avant cette échéance. Il s'agit d'un **contrôle anti-silence planifié** : vérifie si le script est toujours pertinent et sain (sans bogue silencieux qui l'empêcherait de détecter un vrai événement). Si le script est **sain** et qu'il n'y a rien à faire, **ne modifie pas le script** (prolonge simplement l'horizon \`--safety-hours\` si nécessaire, ou utilise \`pause\` / \`remove\` si la veille n'a plus lieu d'être) ; ne corrige le script que si un véritable bogue ou faux positif est identifié.`,
 		].join("\n");
 	} else if (triggerReason === "manual") {
 		triggerBlock = `- Motif : **Déclenchement manuel depuis SlideFlow** par Henri sur ${params.currentHost}.`;
@@ -1349,7 +1463,7 @@ export function buildScriptWatcherWakePrompt(params: {
 				: "N/A (erreur de lancement / timeout)";
 		const parts = [
 			`- Motif : **${triggerReason === "script_error" ? "Erreur d'exécution / timeout du script" : "Code de retour non nul du script"}** (code : \`${codeLabel}\`, durée : ${execution ? `${execution.durationMs} ms` : "N/A"}).`,
-			`- Rappel important : tout code de retour non nul ou erreur te réveille volontairement (y compris un bug ou une condition mal calibrée dans le script). **Si tu constates que tu as été réveillé pour rien (rien à faire)**, applique impérativement la règle anti-faux-réveils ci-dessous : identifie la cause racine exacte et corrige le script pour ne plus être réveillé inutilement à l'avenir.`,
+			`- Rappel important : tout code de retour non nul ou erreur te réveille volontairement (y compris un bogue ou une condition mal calibrée dans le script). **Si tu constates qu'il n'y avait rien à faire**, applique la règle anti-faux-réveils nuancée ci-dessous : corrige le script uniquement si un **véritable faux positif ou bogue de logique** est identifié (sans jamais toucher un script sain dont l'événement a simplement été résolu entre-temps, et sans jamais sur-filtrer ni avaler de vraies erreurs Fail-Fast).`,
 		];
 		if (execution?.spawnError) {
 			parts.push(`- Erreur système : ${execution.spawnError}`);
@@ -1392,9 +1506,9 @@ export function buildScriptWatcherWakePrompt(params: {
 		``,
 		`## 3. Protocole obligatoire (/one-shot, Anti-Faux-Réveils, Notes Obsidian, Mise à jour du Watcher & Clôture)`,
 		`1. **Applique intégralement le skill \`/one-shot\`** (\`${oneShotSkillPath}\`) en totale autonomie (zéro \`ask_question\`).`,
-		`2. **Règle impérative anti-faux-réveils (si tu as été réveillé pour rien)** : si, après vérification, tu constates qu'il n'y avait **rien à faire** (faux positif, événement déjà traité non dédupliqué, condition/seuil mal calibré, état obsolète, bug ou erreur transitoire du script, ciblage PC inadapté ou garde-fou \`safetyWakeAt\` trop court), **ne te contente JAMAIS de terminer sans corriger** :`,
-		`   - **Diagnostique la cause racine exacte** en inspectant la sortie ci-dessus et le script actuellement enregistré (\`python ${JSON.stringify(params.cliScriptPath)} get ${JSON.stringify(watcher.key)}\`${watcher.scriptPath ? ` ou \`${watcher.scriptPath}\`` : ""}) pour comprendre précisément pourquoi le script t'a réveillé à tort.`,
-		`   - **Corrige durablement le script de veille** (sa logique, sa déduplication/mémoire d'état, ses seuils, son ciblage hôte ou son horizon \`--safety-hours\` — voire \`pause\` / \`remove\` si la surveillance n'a plus lieu d'être), enregistre la correction via \`upsert\` ci-dessous et **exécute le script corrigé localement pour vérifier qu'il renvoie bien \`exit 0\` dans l'état actuel**, afin de ne plus jamais te réveiller pour rien à l'avenir.`,
+		`2. **Règle anti-faux-réveils nuancée (si tu constates qu'il n'y avait rien à faire)** : inspecte obligatoirement la sortie ci-dessus et le script actuellement enregistré (\`python ${JSON.stringify(params.cliScriptPath)} get ${JSON.stringify(watcher.key)}\`${watcher.scriptPath ? ` ou \`${watcher.scriptPath}\`` : ""}) pour distinguer strictement deux cas :`,
+		`   - **(a) Véritable faux positif ou bogue de logique identifié** (événement déjà traité non dédupliqué, condition/seuil mal calibré, état obsolète, bug de code, ciblage PC inadapté ou garde-fou \`safetyWakeAt\` trop court) : **ne te contente JAMAIS de terminer sans corriger** — corrige durablement le script ou sa configuration via \`upsert\` (ou \`pause\` / \`remove\` si la veille n'a plus lieu d'être), puis **exécute le script corrigé localement pour vérifier qu'il renvoie bien \`exit 0\` dans l'état actuel** afin que ce faux réveil ne se reproduise plus.`,
+		`   - **(b) Script sain sans bogue** (réveil normal de sécurité anti-silence \`safety_timeout\` où le script fonctionne sainement, ou événement légitime déjà résolu entre-temps par Henri ou un autre PC) : **ne modifie PAS un script sain** (prolonge simplement \`--safety-hours\` si besoin), et **ne sur-filtre ni ne masque JAMAIS de vraies erreurs** (\`Fail-Fast\`, interdiction de tout \`try/except\` silencieux renvoyant \`exit 0\`).`,
 		`3. **Anti-réentrance active** : tant que ta session tourne, SlideFlow maintient ce watcher en pause (aucune relance parallèle). Le verrou sera libéré automatiquement à la fin de ta session.`,
 		`4. **Inspecter, mettre à jour, corriger ou supprimer le watcher avant de terminer** (unicité stricte garantie : 1 seul watcher par projet/note, script embarqué synchronisé Multi-PC) :`,
 		`   - Inspecter la configuration et le script source actuellement enregistrés :`,
@@ -1494,6 +1608,8 @@ export class ScriptWatcherEngine {
 				MIN_SCRIPT_WATCHER_INTERVAL_MIN,
 				cfg.pollIntervalMin || DEFAULT_SCRIPT_WATCHER_POLL_MIN
 			),
+			reuseConversationByDefault: cfg.reuseConversationByDefault !== false,
+			maxTurnsBeforeRotate: cfg.maxTurnsBeforeRotate,
 			syncGate: this.syncGate.getStatus(),
 			lastCheckAt: this.lastCheckAt,
 			nextCheckAt: this.nextCheckAt,
@@ -1870,16 +1986,21 @@ export class ScriptWatcherEngine {
 	public async updateActiveRunMetadata(
 		watcherKey: string,
 		runId: string,
-		patch: Partial<Pick<ScriptWatcherActiveRun, "pid" | "conversationId" | "backendMode">>
+		patch: Partial<Pick<ScriptWatcherActiveRun, "pid" | "conversationId" | "backendMode">> & {
+			model?: string | null;
+			wakeCount?: number | null;
+			rotatedReason?: string | null;
+		}
 	): Promise<void> {
 		const norm = normalizeWatcherKey(watcherKey);
 		await this.mutateStore((store) => {
 			const entry = store.watchers[norm];
 			if (!entry || !entry.activeRun || entry.activeRun.runId !== runId) return false;
+			const nowIso = new Date().toISOString();
 			// I1 fix: never overwrite an already-populated field (e.g. CLI pid from synchronous onSpawn) with null
 			const nextRun: ScriptWatcherActiveRun = {
 				...entry.activeRun,
-				heartbeatAt: new Date().toISOString(),
+				heartbeatAt: nowIso,
 			};
 			if (patch.pid !== null && patch.pid !== undefined) {
 				nextRun.pid = patch.pid;
@@ -1891,6 +2012,31 @@ export class ScriptWatcherEngine {
 				nextRun.backendMode = patch.backendMode;
 			}
 			entry.activeRun = nextRun;
+
+			if (nextRun.conversationId) {
+				const hostKey = nextRun.host || this.hostName;
+				const byHost: Record<string, ScriptWatcherHostConversation> = {
+					...(entry.conversationsByHost || {}),
+				};
+				const prevRec = byHost[hostKey];
+				const resolvedWakeCount =
+					typeof patch.wakeCount === "number" && patch.wakeCount > 0
+						? patch.wakeCount
+						: prevRec && prevRec.conversationId === nextRun.conversationId
+							? Math.max(1, prevRec.wakeCount || 1)
+							: 1;
+				byHost[hostKey] = {
+					conversationId: nextRun.conversationId,
+					backendMode: nextRun.backendMode,
+					model: (patch.model || prevRec?.model || entry.model || DREAM_INBOX_ORCHESTRATOR_MODEL).trim(),
+					updatedAt: nowIso,
+					wakeCount: resolvedWakeCount,
+				};
+				entry.conversationsByHost = byHost;
+			}
+			if (patch.rotatedReason !== undefined) {
+				entry.lastConversationRotatedReason = patch.rotatedReason;
+			}
 			return true;
 		});
 		await this.refreshWatchersFromDisk();
@@ -2159,6 +2305,13 @@ export class ScriptWatcherEngine {
 			const claimed: ScriptWatcherEntry = claimedWatcher;
 			this.localTelemetry.delete(key);
 			const modelLabel = claimed.model || DREAM_INBOX_ORCHESTRATOR_MODEL;
+			const reuseMeta = resolveWatcherEffectiveMeta(
+				claimed,
+				defaultMin,
+				vaultBasePath,
+				cfg.reuseConversationByDefault !== false
+			);
+			const hostConversation = claimed.conversationsByHost?.[this.hostName] ?? null;
 			const prompt = buildScriptWatcherWakePrompt({
 				watcher: claimed,
 				triggerReason,
@@ -2180,14 +2333,25 @@ export class ScriptWatcherEngine {
 					execution,
 					prompt,
 					modelLabel,
+					reuseConversation: reuseMeta.reuseConversation,
+					maxTurnsBeforeRotate: cfg.maxTurnsBeforeRotate,
+					hostConversation,
 				});
 				await this.updateActiveRunMetadata(key, runId, {
 					pid: launchRes.pid,
 					conversationId: launchRes.conversationId,
 					backendMode: launchRes.backendMode,
+					model: modelLabel,
+					wakeCount: launchRes.wakeCount,
+					rotatedReason: launchRes.rotatedReason ?? null,
 				});
+				const reuseSuffix = launchRes.reusedConversation
+					? ` · fil repris #${launchRes.wakeCount || 2}`
+					: launchRes.rotatedReason
+						? ` · nouveau fil (${launchRes.rotatedReason})`
+						: "";
 				this.callbacks.onNotify?.(
-					`⏰ Réveil /one-shot lancé pour « ${claimed.label} » (${decision.summary}).`,
+					`⏰ Réveil /one-shot lancé pour « ${claimed.label} » (${decision.summary}${reuseSuffix}).`,
 					7000
 				);
 			} catch (err: any) {

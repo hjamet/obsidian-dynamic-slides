@@ -15,6 +15,7 @@
  *   CLI argument cap and zero extra Remote Control instances.
  */
 
+import { spawn } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
 import * as os from "os";
@@ -46,9 +47,42 @@ export interface HubConversationStatus {
 	id: string;
 	projectId: string | null;
 	runState: string;
+	archived: boolean;
 	summary: string;
 	updateTime: string | null;
 }
+
+export interface ConversationTranscriptHealth {
+	exists: boolean;
+	transcriptPath: string;
+	plannerTurns: number;
+	compactionCount: number;
+	stepIndex: number;
+	lastContextTokens: number;
+	peakContextTokens: number;
+	lastModel: string | null;
+	transcriptSizeBytes: number;
+}
+
+export interface ConversationReuseDecision {
+	shouldReuse: boolean;
+	reason: string;
+	health: ConversationTranscriptHealth;
+}
+
+/**
+ * Canonical ROOT long-conversation threshold directly mirroring `token_telemetry_cli.py`
+ * (`Sessions ROOT > 80 tours LLM — recommandation /handover ou /compact`), empirically sitting
+ * right at the 83-turn median of 1st-compaction onset across Gemini-4-Neon ROOT sessions.
+ */
+export const DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE = 80;
+
+/**
+ * Model-agnostic auto-compaction ceiling: tolerates at most 1 automatic Antigravity compaction
+ * checkpoint (`CHECKPOINT` "Resuming from a compaction") and rotates before a 2nd lossy
+ * summary-of-summary degradation, regardless of model window size (200k Claude, 512k Gemini, 1M+).
+ */
+export const DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE = 2;
 
 export interface HubTranscriptProgress {
 	liveStep: string | null;
@@ -62,6 +96,11 @@ export interface HubMonitorOptions {
 	conversationId: string;
 	expectedProjectId: string;
 	initialHub: AntigravityHubInfo;
+	/**
+	 * When resuming an existing conversation via `agentapi send-message`, pass the pre-wakeup
+	 * `stepIndex` so old steps from prior turns never trigger premature completion or stale errors.
+	 */
+	minStepIndex?: number;
 	onStepUpdate?: (stepLabel: string, stepIndex: number) => void;
 	onHubUpdated?: (hub: AntigravityHubInfo) => void;
 	pollIntervalMs?: number;
@@ -122,8 +161,8 @@ export function normalizeHubModelId(rawModel: string | null | undefined): string
 	return slug || null;
 }
 
-function getAntigravityAppDataDir(): string {
-	return path.join(os.homedir(), ".gemini", "antigravity");
+function getAntigravityAppDataDir(backendMode: "hub" | "cli" = "hub"): string {
+	return path.join(os.homedir(), ".gemini", backendMode === "cli" ? "antigravity-cli" : "antigravity");
 }
 
 export function readDesktopRemoteControlHostname(): string {
@@ -425,8 +464,324 @@ export async function getHubConversation(
 		id: String(resp.json.id || conversationId),
 		projectId: resp.json.metadata?.projectId ? String(resp.json.metadata.projectId) : null,
 		runState: String(resp.json.state?.runState || ""),
+		archived: Boolean(resp.json.annotations?.archived),
 		summary: String(resp.json.state?.summary || ""),
 		updateTime: resp.json.state?.updateTime ? String(resp.json.state.updateTime) : null,
+	};
+}
+
+/**
+ * Resolves the official Antigravity `agentapi` command (`language_server.exe agentapi ...` on
+ * Windows, `~/.gemini/antigravity/bin/agentapi` on Unix) so SlideFlow can execute
+ * `agentapi send-message` directly with `shell: false` and `windowsHide: true` (zero terminal
+ * flash and zero `cmd.exe` escaping corruption on multiline UTF-8 prompts).
+ */
+export function resolveAntigravityAgentApiSpec(): { executable: string; prefixArgs: string[] } {
+	const binDir = path.join(getAntigravityAppDataDir("hub"), "bin");
+
+	if (process.platform === "win32") {
+		const batPath = path.join(binDir, "agentapi.bat");
+		if (fs.existsSync(batPath)) {
+			try {
+				const raw = fs.readFileSync(batPath, "utf8");
+				const m = raw.match(/"([^"]*language_server\.exe)"\s+agentapi/i);
+				if (m && m[1] && fs.existsSync(m[1])) {
+					return { executable: m[1], prefixArgs: ["agentapi"] };
+				}
+			} catch {
+				// fall through to standard install locations
+			}
+		}
+
+		const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+		const candidates = [
+			path.join(localAppData, "Programs", "antigravity", "resources", "bin", "language_server.exe"),
+			path.join(localAppData, "Programs", "Antigravity", "resources", "bin", "language_server.exe"),
+		];
+		for (const cand of candidates) {
+			if (fs.existsSync(cand)) {
+				return { executable: cand, prefixArgs: ["agentapi"] };
+			}
+		}
+		throw new Error(
+			`Exécutable Antigravity language_server.exe introuvable (vérifié ${batPath} et %LOCALAPPDATA%\\Programs\\antigravity\\resources\\bin\\language_server.exe).`
+		);
+	}
+
+	const unixBin = path.join(binDir, "agentapi");
+	if (fs.existsSync(unixBin)) {
+		return { executable: unixBin, prefixArgs: [] };
+	}
+	return { executable: "agentapi", prefixArgs: [] };
+}
+
+/**
+ * Sends a follow-up prompt to an existing Antigravity Desktop Hub conversation using the official
+ * `agentapi send-message` CLI (`https://antigravity.google/docs/sidecars#agentapi`), invisibly
+ * without spawning a console window. On Windows, payloads > 20,000 chars are spilled to an
+ * off-vault temp file to stay safely below CreateProcessW's 32,767-char command-line cap.
+ */
+export async function sendHubConversationMessage(
+	hub: AntigravityHubInfo,
+	params: {
+		conversationId: string;
+		title?: string;
+		prompt: string;
+		jobId?: string;
+		timeoutMs?: number;
+	}
+): Promise<{ conversationId: string; spilledPromptPath: string | null }> {
+	const conversationId = (params.conversationId || "").trim();
+	if (!conversationId) {
+		throw new Error("sendHubConversationMessage: conversationId vide.");
+	}
+	const spec = resolveAntigravityAgentApiSpec();
+
+	let effectivePrompt = params.prompt;
+	let spilledPromptPath: string | null = null;
+	if (process.platform === "win32" && effectivePrompt.length > 20_000) {
+		const spillDir = path.join(os.tmpdir(), "slideflow_watchers");
+		if (!fs.existsSync(spillDir)) {
+			fs.mkdirSync(spillDir, { recursive: true });
+		}
+		const tag = (params.jobId || `wake_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_");
+		spilledPromptPath = path.join(spillDir, `${tag}_prompt.md`);
+		fs.writeFileSync(spilledPromptPath, params.prompt, "utf8");
+		effectivePrompt =
+			`Reprise automatique SlideFlow : lis et exécute intégralement les instructions de réveil enregistrées dans ce fichier : ${spilledPromptPath}`;
+	}
+
+	const args: string[] = [...spec.prefixArgs, "send-message"];
+	if (params.title && params.title.trim()) {
+		args.push(`--title=${params.title.trim()}`);
+	}
+	args.push(conversationId, effectivePrompt);
+
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${hub.httpPort}`,
+		ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+	};
+
+	const timeoutMs = Math.max(5_000, params.timeoutMs ?? 20_000);
+
+	return new Promise((resolve, reject) => {
+		let stdout = "";
+		let stderr = "";
+		let settled = false;
+
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(spec.executable, args, {
+				env,
+				shell: false,
+				windowsHide: true,
+				detached: false,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+		} catch (err: any) {
+			reject(new Error(`Échec lancement agentapi send-message : ${err?.message || String(err)}`));
+			return;
+		}
+
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			try {
+				child.kill();
+			} catch {
+				// ignore
+			}
+			reject(new Error(`Timeout agentapi send-message après ${Math.round(timeoutMs / 1000)}s`));
+		}, timeoutMs);
+
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (err: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			reject(new Error(`Erreur agentapi send-message : ${err.message}`));
+		});
+		child.on("close", (code: number | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+
+			let parsed: any = null;
+			try {
+				parsed = stdout.trim() ? JSON.parse(stdout.trim()) : null;
+			} catch {
+				parsed = null;
+			}
+			const apiErr =
+				parsed && typeof parsed.error === "string" && parsed.error.trim()
+					? parsed.error.trim()
+					: null;
+			if (code !== 0 || apiErr) {
+				const detail = apiErr || stderr.trim() || stdout.trim() || `exit ${code}`;
+				reject(new Error(`agentapi send-message échoué (${code ?? "null"}): ${detail}`));
+				return;
+			}
+			resolve({ conversationId, spilledPromptPath });
+		});
+	});
+}
+
+/**
+ * Inspects a local conversation's `transcript.jsonl` to measure exact Antigravity telemetry
+ * metrics (`plannerTurns`, `compactionCount`, `stepIndex`, `lastContextTokens`, `peakContextTokens`).
+ */
+export function inspectConversationTranscriptHealth(
+	conversationId: string,
+	backendMode: "hub" | "cli" = "hub"
+): ConversationTranscriptHealth {
+	const transcriptPath = path.join(
+		getAntigravityAppDataDir(backendMode),
+		"brain",
+		conversationId,
+		".system_generated",
+		"logs",
+		"transcript.jsonl"
+	);
+	const empty: ConversationTranscriptHealth = {
+		exists: false,
+		transcriptPath,
+		plannerTurns: 0,
+		compactionCount: 0,
+		stepIndex: -1,
+		lastContextTokens: 0,
+		peakContextTokens: 0,
+		lastModel: null,
+		transcriptSizeBytes: 0,
+	};
+	if (!conversationId || !fs.existsSync(transcriptPath)) {
+		return empty;
+	}
+
+	let raw = "";
+	let sizeBytes = 0;
+	try {
+		const stat = fs.statSync(transcriptPath);
+		sizeBytes = stat.size;
+		raw = fs.readFileSync(transcriptPath, "utf8");
+	} catch {
+		return empty;
+	}
+
+	let plannerTurns = 0;
+	let compactionCount = 0;
+	let maxStepIndex = -1;
+	let lastContextTokens = 0;
+	let peakContextTokens = 0;
+	let lastModel: string | null = null;
+
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("{")) continue;
+		let obj: any;
+		try {
+			obj = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (typeof obj.step_index === "number" && obj.step_index > maxStepIndex) {
+			maxStepIndex = obj.step_index;
+		}
+		const type = String(obj.type || "").toUpperCase();
+		if (type === "PLANNER_RESPONSE") {
+			plannerTurns++;
+			const inp = Number(obj.input_tokens) || 0;
+			const cache = Number(obj.cache_read_tokens) || 0;
+			const ctx = inp + cache;
+			if (ctx > 0) {
+				lastContextTokens = ctx;
+				if (ctx > peakContextTokens) {
+					peakContextTokens = ctx;
+				}
+			}
+			if (typeof obj.model === "string" && obj.model.trim()) {
+				lastModel = obj.model.trim();
+			}
+		} else if (type === "CHECKPOINT") {
+			const content = String(obj.content || "").toLowerCase();
+			if (content.includes("compaction")) {
+				compactionCount++;
+			}
+		}
+	}
+
+	return {
+		exists: true,
+		transcriptPath,
+		plannerTurns,
+		compactionCount,
+		stepIndex: maxStepIndex,
+		lastContextTokens,
+		peakContextTokens,
+		lastModel,
+		transcriptSizeBytes: sizeBytes,
+	};
+}
+
+/**
+ * Decides whether an existing local conversation should be reused or automatically rotated to a
+ * fresh thread based on Antigravity's real telemetry signals (zero model-specific token constants):
+ * 1. `compactionCount >= maxCompactions` (default 2) -> repeated lossy compaction (summary of summary).
+ * 2. `plannerTurns > maxTurns` (default 80, canonical `token_telemetry_cli.py` ROOT handover threshold).
+ */
+export function evaluateConversationReuseDecision(
+	health: ConversationTranscriptHealth,
+	options?: {
+		maxTurns?: number;
+		maxCompactions?: number;
+	}
+): ConversationReuseDecision {
+	const maxTurns =
+		typeof options?.maxTurns === "number" && Number.isFinite(options.maxTurns)
+			? Math.max(0, Math.round(options.maxTurns))
+			: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE;
+	const maxCompactions =
+		typeof options?.maxCompactions === "number" && Number.isFinite(options.maxCompactions)
+			? Math.max(1, Math.round(options.maxCompactions))
+			: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE;
+
+	if (!health.exists) {
+		return {
+			shouldReuse: false,
+			reason: "transcript introuvable sur ce poste",
+			health,
+		};
+	}
+
+	if (health.compactionCount >= maxCompactions) {
+		return {
+			shouldReuse: false,
+			reason: `${health.compactionCount} compaction(s) déjà effectuée(s) (seuil ${maxCompactions}) — risque de perte de contexte`,
+			health,
+		};
+	}
+
+	if (maxTurns > 0 && health.plannerTurns > maxTurns) {
+		return {
+			shouldReuse: false,
+			reason: `${health.plannerTurns} tours LLM > seuil ${maxTurns} (télémétrie Antigravity)`,
+			health,
+		};
+	}
+
+	const ctxLabel =
+		health.lastContextTokens > 0
+			? `${Math.round(health.lastContextTokens / 1000)}k tok`
+			: "ctx N/A";
+	return {
+		shouldReuse: true,
+		reason: `${health.plannerTurns}/${maxTurns > 0 ? maxTurns : "∞"} tours · ${health.compactionCount} compaction(s) · ${ctxLabel}`,
+		health,
 	};
 }
 
@@ -444,10 +799,15 @@ function formatToolStepLabel(toolName: string, stepIndex: number): string {
 /**
  * Inspects the tail of `~/.gemini/antigravity/brain/<convId>/.system_generated/logs/transcript.jsonl`
  * to display crisp live step labels and detect cancellations/errors cleanly.
+ * When `minStepIndex` is provided (resumed conversation), ignores steps `<= minStepIndex` so prior
+ * turns never produce false completion or stale error states.
  */
-export function readHubConversationLiveProgress(conversationId: string): HubTranscriptProgress {
+export function readHubConversationLiveProgress(
+	conversationId: string,
+	minStepIndex?: number
+): HubTranscriptProgress {
 	const transcriptPath = path.join(
-		getAntigravityAppDataDir(),
+		getAntigravityAppDataDir("hub"),
 		"brain",
 		conversationId,
 		".system_generated",
@@ -496,6 +856,7 @@ export function readHubConversationLiveProgress(conversationId: string): HubTran
 	}
 
 	const rawLines = chunk.split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
+	const hasMinStep = typeof minStepIndex === "number" && Number.isFinite(minStepIndex);
 	let lastObj: any = null;
 	let lastStepIndex = 0;
 	let lastLiveStep: string | null = null;
@@ -508,9 +869,12 @@ export function readHubConversationLiveProgress(conversationId: string): HubTran
 		} catch {
 			continue;
 		}
-		lastObj = obj;
 		const idx = typeof obj.step_index === "number" ? obj.step_index : lastStepIndex;
 		if (idx > lastStepIndex) lastStepIndex = idx;
+		if (hasMinStep && idx <= (minStepIndex as number)) {
+			continue;
+		}
+		lastObj = obj;
 
 		const type = String(obj.type || "").toUpperCase();
 		const status = String(obj.status || "").toUpperCase();
@@ -526,9 +890,12 @@ export function readHubConversationLiveProgress(conversationId: string): HubTran
 			} else {
 				lastLiveStep = `💭 Analyse…${idx > 0 ? ` · #${idx}` : ""}`;
 			}
-		} else if (type === "USER_INPUT") {
+		} else if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") {
 			if (!lastLiveStep) {
-				lastLiveStep = "🚀 Prompt envoyé (Obsidian)";
+				lastLiveStep =
+					type === "SYSTEM_MESSAGE"
+						? "🔄 Reprise envoyée (SlideFlow)"
+						: "🚀 Prompt envoyé (Obsidian)";
 			}
 		}
 	}
@@ -536,7 +903,7 @@ export function readHubConversationLiveProgress(conversationId: string): HubTran
 	if (!lastObj) {
 		return {
 			liveStep: null,
-			stepIndex: 0,
+			stepIndex: lastStepIndex,
 			terminalState: "unknown",
 			errorDetail: null,
 			hasAgentResponse: false,
@@ -581,10 +948,14 @@ export async function monitorHubConversation(
 	options: HubMonitorOptions
 ): Promise<HubMonitorResult> {
 	const pollMs = Math.max(1000, options.pollIntervalMs ?? 2500);
+	const hasMinStep =
+		typeof options.minStepIndex === "number" && Number.isFinite(options.minStepIndex);
 	let currentHub = options.initialHub;
 	let consecutiveHubErrors = 0;
 	let lastStepLabel = "";
 	let idleConfirmCount = 0;
+	let sawRunning = false;
+	let preStartIdleTicks = 0;
 
 	while (true) {
 		if (options.isStopped?.()) {
@@ -651,18 +1022,40 @@ export async function monitorHubConversation(
 			};
 		}
 
-		const progress = readHubConversationLiveProgress(options.conversationId);
+		const progress = readHubConversationLiveProgress(
+			options.conversationId,
+			hasMinStep ? options.minStepIndex : undefined
+		);
 		if (progress.liveStep && progress.liveStep !== lastStepLabel) {
 			lastStepLabel = progress.liveStep;
 			options.onStepUpdate?.(progress.liveStep, progress.stepIndex);
 		}
 
 		if (conv.runState === "RUN_STATE_RUNNING" || conv.runState === "RUN_STATE_CANCELLING") {
+			sawRunning = true;
+			preStartIdleTicks = 0;
 			idleConfirmCount = 0;
 			continue;
 		}
 
 		if (conv.runState === "RUN_STATE_IDLE") {
+			// When resuming an existing conversation, wait until the new turn actually starts or
+			// produces a response strictly past `minStepIndex` (never exit early on prior turn's IDLE).
+			if (hasMinStep && !sawRunning && !progress.hasAgentResponse) {
+				preStartIdleTicks++;
+				if (preStartIdleTicks < 12) {
+					continue;
+				}
+				return {
+					exitCode: 1,
+					conversationId: options.conversationId,
+					projectId: conv.projectId || options.expectedProjectId,
+					instanceId: currentHub.instanceId,
+					streamError:
+						"Le réveil de la conversation existante n'a pas démarré dans Antigravity Hub après 30s",
+				};
+			}
+
 			idleConfirmCount++;
 			// Fail-Fast on explicit cancel/error even while an Orchestrator lock may still exist
 			if (progress.terminalState === "canceled" || progress.terminalState === "error") {

@@ -583,7 +583,8 @@ export class AgySidebarView extends ItemView {
 		const metaInfo = resolveWatcherEffectiveMeta(
 			w,
 			snap.pollIntervalMin,
-			this.callbacks.getVaultBasePath()
+			this.callbacks.getVaultBasePath(),
+			snap.reuseConversationByDefault
 		);
 		const matchesHost = doesWatcherMatchHost(metaInfo, snap.hostName, snap.userName);
 		const hasHostRule = metaInfo.targetHosts.length > 0 || metaInfo.excludeHosts.length > 0;
@@ -604,10 +605,16 @@ export class AgySidebarView extends ItemView {
 				: metaInfo.excludeHosts.length > 0
 					? `sauf ${metaInfo.excludeHosts.join(", ")}`
 					: "";
+		const hostConv = w.conversationsByHost?.[snap.hostName] || null;
 		const tipLines = [
 			`Clé : ${w.key}`,
 			`Runtime : ${w.runtime}`,
 			`Fréquence : ${metaInfo.intervalMin} min${metaInfo.hasCustomInterval ? " (surcharge script)" : " (défaut)"}`,
+			`Réutilisation fil : ${metaInfo.reuseConversation ? "activée (défaut)" : "désactivée (nouveau fil à chaque réveil)"}`,
+			hostConv
+				? `Fil sur ${snap.hostName} : ${hostConv.conversationId.slice(0, 8)} (réveil #${hostConv.wakeCount || 1} · ${hostConv.backendMode})`
+				: "",
+			w.lastConversationRotatedReason ? `Dernière rotation : ${w.lastConversationRotatedReason}` : "",
 			nextCheckIso && matchesHost ? `Prochain check : ${formatHHMM(nextCheckIso)}` : "",
 			hostRuleSummary ? `Cible PC : ${hostRuleSummary}` : "",
 			w.notePath ? `Note : ${w.notePath}` : "",
@@ -741,6 +748,18 @@ export class AgySidebarView extends ItemView {
 				text: "🖥️ Ce PC",
 			});
 			hostPill.setAttr("title", `Cible PC : ${hostRuleSummary}`);
+		}
+
+		if (matchesHost && metaInfo.reuseConversation && hostConv && hostConv.conversationId) {
+			const wakeNum = hostConv.wakeCount || 1;
+			const convPill = meta.createSpan({
+				cls: "sf-agy-pill",
+				text: `💬 #${wakeNum}`,
+			});
+			convPill.setAttr(
+				"title",
+				`Fil réutilisé sur ${snap.hostName} (${hostConv.conversationId.slice(0, 8)} · réveil #${wakeNum} · rotation auto si trop long)`
+			);
 		}
 
 		if (w.lastCheckAt) {

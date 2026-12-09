@@ -56,6 +56,8 @@ export interface SlideFlowCliJob {
 	queuedDocCount?: number;
 	watcherKey?: string | null;
 	watcherRunId?: string | null;
+	baselineStepIndex?: number | null;
+	reusedConversation?: boolean;
 }
 
 interface ActiveJobsPayload {

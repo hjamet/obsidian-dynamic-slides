@@ -35,6 +35,8 @@ export interface CliRunOptions {
 	jobsDir?: string;
 	jobId?: string;
 	projectName?: string;
+	/** Optional existing CLI conversation ID to resume via `agy --conversation <id>`. */
+	resumeConversationId?: string | null;
 	disablePerTaskRemoteControl?: boolean;
 	onSpawn?: (pid: number | null) => void;
 	onConversationId?: (conversationId: string) => void;
@@ -308,7 +310,7 @@ function formatLiveStepLabel(stepUpdate: any): string | null {
 const LOG_REMOTE_ID_RE =
 	/\[remote-control-([a-zA-Z0-9-]+)\]\s+(?:Connection status:\s+Connected|Starting V2 remote control connection)/i;
 const LOG_PROJECT_ID_RE = /Conversation using project ID:\s+(\S+)/i;
-const LOG_CONV_ID_RE = /Created conversation\s+([a-f0-9-]+)/i;
+const LOG_CONV_ID_RE = /(?:Created|Resum(?:ed|ing)|Loaded)\s+conversation\s+([a-f0-9-]+)/i;
 
 export function runCliCommand(
 	template: string,
@@ -365,6 +367,14 @@ export function runCliCommand(
 			extraPrefixArgs.push("--project", projectName);
 		}
 
+		const resumeConvId = (options.resumeConversationId || "").trim();
+		if (
+			resumeConvId &&
+			!hasCliFlag(finalArgs, ["-conversation", "--conversation", "-resume", "--resume", "-r"])
+		) {
+			extraPrefixArgs.push("--conversation", resumeConvId);
+		}
+
 		if (!hasCliFlag(finalArgs, ["-output-format", "--output-format"])) {
 			extraPrefixArgs.push("--output-format", "stream-json");
 			usingStreamJson = true;
@@ -413,7 +423,7 @@ export function runCliCommand(
 		let stdoutLineBuf = "";
 		let settled = false;
 
-		let conversationId: string | null = null;
+		let conversationId: string | null = (options.resumeConversationId || "").trim() || null;
 		let projectId: string | null = null;
 		let liveInstanceId: string | null = null;
 		let streamError: string | null = null;

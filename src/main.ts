@@ -92,9 +92,15 @@ import {
 import {
 	AntigravityHubInfo,
 	createHubConversation,
+	DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
+	DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE,
+	evaluateConversationReuseDecision,
 	getHubConversation,
+	inspectConversationTranscriptHealth,
 	monitorHubConversation,
+	normalizeHubModelId,
 	readHubConversationLiveProgress,
+	sendHubConversationMessage,
 } from "./antigravityHubClient";
 import { AgySidebarView, SLIDEFLOW_AGY_VIEW_TYPE } from "./agySidebarView";
 import { QuotaTracker } from "./quotaTracker";
@@ -160,6 +166,8 @@ export interface SlideFlowSettings {
 	scriptWatchersPollIntervalMin: number; // Default check interval in minutes (default 15; per-script override via frontmatter/CLI)
 	scriptWatchersTimeoutSec: number; // Default per-script timeout in seconds (default 60)
 	scriptWatchersDefaultSafetyHours: number; // Default safety wake horizon in hours (default 24)
+	scriptWatchersReuseConversation: boolean; // Reuse the same local conversation on script wake-ups by default (true)
+	scriptWatchersMaxTurnsBeforeRotate: number; // Auto-rotate to fresh conversation when LLM turns exceed N (default 80, aligned with token_telemetry_cli.py)
 	whisperModel: string;
 	whisperLanguage: string;
 }
@@ -206,6 +214,8 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	scriptWatchersPollIntervalMin: DEFAULT_SCRIPT_WATCHER_POLL_MIN,
 	scriptWatchersTimeoutSec: DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC,
 	scriptWatchersDefaultSafetyHours: DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
+	scriptWatchersReuseConversation: true,
+	scriptWatchersMaxTurnsBeforeRotate: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE,
 	whisperModel: "medium",
 	whisperLanguage: "fr",
 };
@@ -391,6 +401,12 @@ export default class SlideFlowPlugin extends Plugin {
 				defaultSafetyHours:
 					this.settings.scriptWatchersDefaultSafetyHours ||
 					DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
+				reuseConversationByDefault: this.settings.scriptWatchersReuseConversation !== false,
+				maxTurnsBeforeRotate:
+					typeof this.settings.scriptWatchersMaxTurnsBeforeRotate === "number" &&
+					Number.isFinite(this.settings.scriptWatchersMaxTurnsBeforeRotate)
+						? this.settings.scriptWatchersMaxTurnsBeforeRotate
+						: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE,
 			}),
 			getVaultBasePath: () => this.reviewStore.getVaultBasePath(),
 			getCliScriptPath: () =>
@@ -2073,12 +2089,35 @@ export default class SlideFlowPlugin extends Plugin {
 						formatJobNotesLabel(job.notes),
 						undefined,
 						job.watcherKey || undefined,
-						job.watcherRunId || undefined
+						job.watcherRunId || undefined,
+						typeof job.baselineStepIndex === "number" ? job.baselineStepIndex : undefined
 					);
 					continue;
 				}
 				if (conv && conv.runState === "RUN_STATE_IDLE") {
-					const prog = readHubConversationLiveProgress(job.conversationId);
+					const minStep =
+						typeof job.baselineStepIndex === "number" ? job.baselineStepIndex : undefined;
+					const prog = readHubConversationLiveProgress(job.conversationId, minStep);
+					const ageMs = nowMs - new Date(job.startedAt).getTime();
+					if (minStep !== undefined && !prog.hasAgentResponse && ageMs < 30_000) {
+						// Resumed turn just sent right before Obsidian reload — re-attach monitor
+						if (job.watcherKey && job.watcherRunId) {
+							this.scriptWatcherEngine.registerOwnedRun(job.watcherKey, job.watcherRunId);
+						}
+						this.attachHubJobMonitor(
+							job.id,
+							job.conversationId,
+							job.projectId || "",
+							liveHub,
+							"script_watcher",
+							formatJobNotesLabel(job.notes),
+							undefined,
+							job.watcherKey || undefined,
+							job.watcherRunId || undefined,
+							minStep
+						);
+						continue;
+					}
 					const isErr = prog.terminalState === "canceled" || prog.terminalState === "error";
 					const reason = isErr
 						? prog.errorDetail || "Conversation interrompue dans Antigravity"
@@ -4658,7 +4697,8 @@ export default class SlideFlowPlugin extends Plugin {
 		jobLabel?: string,
 		orchestratorId?: string,
 		watcherKey?: string,
-		watcherRunId?: string
+		watcherRunId?: string,
+		minStepIndex?: number
 	): void {
 		if (this.liveOwnedJobIds.has(jobId)) return;
 		this.liveOwnedJobIds.add(jobId);
@@ -4669,6 +4709,7 @@ export default class SlideFlowPlugin extends Plugin {
 			conversationId,
 			expectedProjectId,
 			initialHub,
+			minStepIndex,
 			isStopped: () => this.unloaded,
 			shouldStayAliveWhileIdle:
 				source === "dream_inbox" && orchestratorId
@@ -4897,17 +4938,153 @@ export default class SlideFlowPlugin extends Plugin {
 		const jobId = input.jobId;
 		const startedAt = new Date().toISOString();
 		const modelLabel = input.modelLabel || DREAM_INBOX_ORCHESTRATOR_MODEL;
+		const requestedModelSlug = normalizeHubModelId(modelLabel);
 		const convTitle = `⏰ Réveil · ${input.watcher.label}`;
 		const noteLabels = [input.watcher.label || input.watcher.key];
+		const hostConv = input.hostConversation;
+		const maxTurns =
+			typeof input.maxTurnsBeforeRotate === "number" && Number.isFinite(input.maxTurnsBeforeRotate)
+				? input.maxTurnsBeforeRotate
+				: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE;
+
+		const injectWakeContextNote = (basePrompt: string, noteLine: string): string => {
+			if (!noteLine) return basePrompt;
+			if (basePrompt.startsWith("/one-shot\n\n")) {
+				return `/one-shot\n\n${noteLine}\n\n${basePrompt.slice("/one-shot\n\n".length)}`;
+			}
+			return `${noteLine}\n\n${basePrompt}`;
+		};
 
 		// Primary path: launch directly into the running Antigravity Desktop Hub
 		const liveHub = await this.agyServer.getLiveHub();
 		if (liveHub) {
+			let rotatedReason: string | null = null;
+
+			if (
+				input.reuseConversation &&
+				hostConv &&
+				hostConv.backendMode === "hub" &&
+				hostConv.conversationId
+			) {
+				const prevModelSlug = normalizeHubModelId(hostConv.model);
+				if (prevModelSlug && requestedModelSlug && prevModelSlug !== requestedModelSlug) {
+					rotatedReason = `modèle modifié (${prevModelSlug} → ${requestedModelSlug})`;
+				} else {
+					let existingConv = null;
+					try {
+						existingConv = await getHubConversation(liveHub, hostConv.conversationId);
+					} catch (err: any) {
+						rotatedReason = `vérification Hub impossible (${err?.message || "erreur"})`;
+					}
+
+					if (!rotatedReason) {
+						if (!existingConv) {
+							rotatedReason = "conversation précédente introuvable sur ce poste";
+						} else if (existingConv.archived) {
+							rotatedReason = "conversation précédente archivée";
+						} else if (existingConv.projectId && existingConv.projectId !== resolvedProj.id) {
+							rotatedReason = "conversation précédente dans un autre projet";
+						} else if (existingConv.runState !== "RUN_STATE_IDLE") {
+							rotatedReason = `conversation précédente déjà active (${existingConv.runState})`;
+						} else {
+							const health = inspectConversationTranscriptHealth(hostConv.conversationId, "hub");
+							const reuseDecision = evaluateConversationReuseDecision(health, {
+								maxTurns,
+								maxCompactions: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
+							});
+							if (!reuseDecision.shouldReuse) {
+								rotatedReason = reuseDecision.reason;
+							} else {
+								const nextWakeCount = (hostConv.wakeCount || 1) + 1;
+								const baselineStepIndex = Math.max(0, health.stepIndex);
+								const resumedPrompt = injectWakeContextNote(
+									input.prompt,
+									`🔄 **Reprise automatique de la conversation précédente** (réveil #${nextWakeCount} sur ce fil · ${reuseDecision.reason} — contexte précédent conservé, relis uniquement ce qui a changé).`
+								);
+								try {
+									await sendHubConversationMessage(liveHub, {
+										conversationId: hostConv.conversationId,
+										title: `${convTitle} (#${nextWakeCount})`,
+										prompt: resumedPrompt,
+										jobId,
+									});
+
+									await this.activeJobsTracker.registerJob({
+										id: jobId,
+										pid: liveHub.pid,
+										cli: "Antigravity Hub",
+										model: modelLabel,
+										status: "running",
+										backendMode: "hub",
+										source: "script_watcher",
+										watcherKey: input.watcher.key,
+										watcherRunId: input.runId,
+										baselineStepIndex,
+										reusedConversation: true,
+										startedAt,
+										commentCount: 0,
+										notes: noteLabels,
+										projectName: resolvedProj.name || configuredProject,
+										projectId: existingConv.projectId || resolvedProj.id,
+										conversationId: hostConv.conversationId,
+										instanceId: liveHub.instanceId,
+										liveStep: `🔄 Fil repris #${nextWakeCount} (${health.plannerTurns} tours · ${input.triggerReason})`,
+									});
+
+									this.attachHubJobMonitor(
+										jobId,
+										hostConv.conversationId,
+										existingConv.projectId || resolvedProj.id,
+										liveHub,
+										"script_watcher",
+										input.watcher.label,
+										undefined,
+										input.watcher.key,
+										input.runId,
+										baselineStepIndex
+									);
+									this.refreshAgySidebarViews();
+									return {
+										jobId,
+										conversationId: hostConv.conversationId,
+										pid: liveHub.pid,
+										backendMode: "hub",
+										reusedConversation: true,
+										wakeCount: nextWakeCount,
+										rotatedReason: null,
+									};
+								} catch (err: any) {
+									console.warn(
+										`[SlideFlow ScriptWatcher] Hub conversation reuse failed for ${input.watcher.key} (${hostConv.conversationId}), starting fresh conversation:`,
+										err
+									);
+									rotatedReason = `échec reprise Hub (${err?.message || "agentapi indisponible"})`;
+								}
+							}
+						}
+					}
+				}
+			} else if (
+				input.reuseConversation &&
+				hostConv &&
+				hostConv.backendMode !== "hub" &&
+				hostConv.conversationId
+			) {
+				rotatedReason = "conversation précédente en mode CLI (bascule vers Hub)";
+			}
+
+			const freshPrompt = rotatedReason
+				? injectWakeContextNote(
+						input.prompt,
+						`🆕 **Nouvelle conversation démarrée automatiquement par SlideFlow** (rotation du fil précédent : ${rotatedReason}).`
+					)
+				: input.prompt;
+
 			const created = await createHubConversation(liveHub, {
 				projectId: resolvedProj.id,
 				title: convTitle,
 				model: modelLabel,
-				prompt: input.prompt,
+				prompt: freshPrompt,
 				tags: ["slideflow", "script-watcher", input.watcher.key],
 			});
 
@@ -4921,6 +5098,7 @@ export default class SlideFlowPlugin extends Plugin {
 				source: "script_watcher",
 				watcherKey: input.watcher.key,
 				watcherRunId: input.runId,
+				reusedConversation: false,
 				startedAt,
 				commentCount: 0,
 				notes: noteLabels,
@@ -4928,7 +5106,9 @@ export default class SlideFlowPlugin extends Plugin {
 				projectId: created.projectId,
 				conversationId: created.conversationId,
 				instanceId: created.instanceId,
-				liveStep: `⏰ Réveil /one-shot démarré (${input.triggerReason})`,
+				liveStep: rotatedReason
+					? `🆕 Nouveau fil (${input.triggerReason})`
+					: `⏰ Réveil /one-shot démarré (${input.triggerReason})`,
 			});
 
 			this.attachHubJobMonitor(
@@ -4948,12 +5128,47 @@ export default class SlideFlowPlugin extends Plugin {
 				conversationId: created.conversationId,
 				pid: created.hubPid,
 				backendMode: "hub",
+				reusedConversation: false,
+				wakeCount: 1,
+				rotatedReason,
 			};
 		}
 
 		// Fallback CLI path when Antigravity Desktop App is closed
+		let cliResumeId: string | null = null;
+		let cliRotatedReason: string | null = null;
+		let cliWakeCount = 1;
+		let cliEffectivePrompt = input.prompt;
+
+		if (
+			input.reuseConversation &&
+			hostConv &&
+			hostConv.backendMode === "cli" &&
+			hostConv.conversationId
+		) {
+			const health = inspectConversationTranscriptHealth(hostConv.conversationId, "cli");
+			const reuseDecision = evaluateConversationReuseDecision(health, {
+				maxTurns,
+				maxCompactions: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
+			});
+			if (reuseDecision.shouldReuse) {
+				cliResumeId = hostConv.conversationId;
+				cliWakeCount = (hostConv.wakeCount || 1) + 1;
+				cliEffectivePrompt = injectWakeContextNote(
+					input.prompt,
+					`🔄 **Reprise automatique de la conversation CLI précédente** (réveil #${cliWakeCount} · ${reuseDecision.reason}).`
+				);
+			} else {
+				cliRotatedReason = reuseDecision.reason;
+				cliEffectivePrompt = injectWakeContextNote(
+					input.prompt,
+					`🆕 **Nouvelle conversation CLI démarrée automatiquement** (rotation : ${cliRotatedReason}).`
+				);
+			}
+		}
+
 		const cliTemplate = `agy --model "${modelLabel}" -p "{{COMMENTS}}"`;
-		const parsed = parseCommandTemplate(cliTemplate, input.prompt);
+		const parsed = parseCommandTemplate(cliTemplate, cliEffectivePrompt);
 		const jobsDir = this.activeJobsTracker.ensureJobsLogDir();
 		const fallbackInstanceId = this.agyServer.getSnapshot().instanceId;
 
@@ -4968,6 +5183,7 @@ export default class SlideFlowPlugin extends Plugin {
 			source: "script_watcher",
 			watcherKey: input.watcher.key,
 			watcherRunId: input.runId,
+			reusedConversation: Boolean(cliResumeId),
 			startedAt,
 			commentCount: 0,
 			notes: noteLabels,
@@ -4975,15 +5191,19 @@ export default class SlideFlowPlugin extends Plugin {
 			agyLogPath: path.join(jobsDir, `${jobId}.agy.log`),
 			projectName: resolvedProj.name || configuredProject || null,
 			projectId: resolvedProj.id || null,
+			conversationId: cliResumeId,
 			instanceId: fallbackInstanceId,
-			liveStep: "⏰ Démarrage Réveil CLI…",
+			liveStep: cliResumeId
+				? `🔄 Reprise Réveil CLI (#${cliWakeCount})…`
+				: "⏰ Démarrage Réveil CLI…",
 		});
 
-		void runCliCommand(cliTemplate, input.prompt, {
+		void runCliCommand(cliTemplate, cliEffectivePrompt, {
 			cwd,
 			jobsDir,
 			jobId,
 			projectName: resolvedProj.id || configuredProject,
+			resumeConversationId: cliResumeId,
 			disablePerTaskRemoteControl:
 				this.settings.agyServerAutoStart || this.agyServer.getSnapshot().status !== "stopped",
 			onSpawn: (pid) => {
@@ -5001,7 +5221,12 @@ export default class SlideFlowPlugin extends Plugin {
 				void this.scriptWatcherEngine.updateActiveRunMetadata(
 					input.watcher.key,
 					input.runId,
-					{ conversationId }
+					{
+						conversationId,
+						model: modelLabel,
+						wakeCount: cliWakeCount,
+						rotatedReason: cliRotatedReason,
+					}
 				);
 			},
 			onProjectId: (projectId) => {
@@ -5077,7 +5302,15 @@ export default class SlideFlowPlugin extends Plugin {
 			});
 
 		this.refreshAgySidebarViews();
-		return { jobId, conversationId: null, pid: null, backendMode: "cli" };
+		return {
+			jobId,
+			conversationId: cliResumeId,
+			pid: null,
+			backendMode: "cli",
+			reusedConversation: Boolean(cliResumeId),
+			wakeCount: cliWakeCount,
+			rotatedReason: cliRotatedReason,
+		};
 	}
 
 	private async launchDreamInboxOrchestrator(
@@ -6836,6 +7069,46 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 						this.plugin.settings.scriptWatchersDefaultSafetyHours = val;
 						swSafetySetting.setDesc(
 							`Fallback safety wake after ${val}h of continuous exit 0 when a watcher omits an explicit deadline.`
+						);
+						await this.plugin.saveSettings();
+						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Reuse same conversation on script wake-ups (default)")
+			.setDesc(
+				"Resumes each watcher's existing Antigravity conversation when found idle on this PC (preserves context & cache), automatically rotating to a fresh conversation when it grows too long (can be overridden per watcher via --reuse-conversation or script frontmatter)."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.scriptWatchersReuseConversation !== false)
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersReuseConversation = val;
+						await this.plugin.saveSettings();
+						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		const swMaxTurns =
+			typeof this.plugin.settings.scriptWatchersMaxTurnsBeforeRotate === "number" &&
+			Number.isFinite(this.plugin.settings.scriptWatchersMaxTurnsBeforeRotate)
+				? this.plugin.settings.scriptWatchersMaxTurnsBeforeRotate
+				: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE;
+		const swRotateSetting = new Setting(containerEl)
+			.setName("Auto-rotate conversation after N LLM turns")
+			.setDesc(
+				`Automatically starts a fresh conversation when the existing thread exceeds ${swMaxTurns} LLM turns (default ${DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE}, matching Antigravity's token_telemetry_cli.py ROOT threshold) OR reaches ${DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE} auto-compactions.`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(20, 300, 10)
+					.setValue(Math.max(20, Math.min(300, swMaxTurns || DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE)))
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						this.plugin.settings.scriptWatchersMaxTurnsBeforeRotate = val;
+						swRotateSetting.setDesc(
+							`Automatically starts a fresh conversation when the existing thread exceeds ${val} LLM turns (default ${DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE}, matching Antigravity's token_telemetry_cli.py ROOT threshold) OR reaches ${DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE} auto-compactions.`
 						);
 						await this.plugin.saveSettings();
 						this.plugin.onScriptWatchersConfigChanged();
