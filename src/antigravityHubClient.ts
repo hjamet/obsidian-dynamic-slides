@@ -383,6 +383,11 @@ export async function createHubConversation(
 	}
 
 	let modelId = normalizeHubModelId(params.model);
+	if (params.model && params.model.trim() && !modelId) {
+		throw new Error(
+			`Modèle Antigravity Hub invalide (refus Fail-Fast de repli silencieux) : "${params.model}".`
+		);
+	}
 
 	const submit = async (selectedModel: string | null) => {
 		const body: Record<string, any> = {
