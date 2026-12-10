@@ -358,6 +358,21 @@ export class AgySidebarView extends ItemView {
 				text: `🤖 Orchestrateur${snap.orchestratorDispatchedCount > 0 ? ` · ${snap.orchestratorDispatchedCount}` : ""}`,
 			});
 		}
+		if (snap.orchestratorWakeCount > 0) {
+			const convTooltipParts: string[] = [];
+			if (snap.orchestratorConversationId) {
+				convTooltipParts.push(`Fil Orchestrateur : ${snap.orchestratorConversationId}`);
+			}
+			convTooltipParts.push(`Cycle(s) sur ce fil : #${snap.orchestratorWakeCount}`);
+			if (snap.orchestratorLastRotatedReason) {
+				convTooltipParts.push(`Dernière rotation : ${snap.orchestratorLastRotatedReason}`);
+			}
+			metaRow.createSpan({
+				cls: "sf-agy-pill",
+				text: `💬 #${snap.orchestratorWakeCount}`,
+				attr: { title: convTooltipParts.join("\n") },
+			});
+		}
 		if (snap.pendingQueueCount > 0) {
 			metaRow.createSpan({
 				cls: "sf-agy-pill is-inbox",

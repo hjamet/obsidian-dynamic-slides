@@ -92,6 +92,9 @@ import {
 import {
 	AntigravityHubInfo,
 	createHubConversation,
+	DEFAULT_ORCHESTRATOR_TURNS_MULTIPLIER,
+	DEFAULT_PRE_SECOND_COMPACTION_PCT,
+	DEFAULT_SUBAGENT_TURNS_MULTIPLIER,
 	DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
 	DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE,
 	evaluateConversationReuseDecision,
@@ -119,10 +122,12 @@ import {
 } from "./dreamInboxWatcher";
 import {
 	buildDreamInboxOrchestratorPrompt,
+	buildDreamInboxOrchestratorResumePrompt,
 	DREAM_INBOX_ORCHESTRATOR_MODEL,
 	ensureDreamInboxSentinelScript,
 	getDreamInboxQueuePath,
 	isOrchestratorExpectingWakeup,
+	recordOrchestratorConversation,
 	updateActiveOrchestratorMetadata,
 } from "./dreamInboxQueue";
 import { ensurePdfConverterScript } from "./pdfConverterScript";
@@ -162,6 +167,7 @@ export interface SlideFlowSettings {
 	dreamInboxFolderId: string; // Cached Drive folder ID (auto-resolved if empty)
 	dreamInboxPollIntervalSec: number; // Polling interval in seconds (default 20)
 	dreamInboxArchiveDir: string; // Off-vault UTF-8 archive directory
+	dreamInboxReuseOrchestratorConversation: boolean; // Reuse idle Dream_Inbox Orchestrator conversation across wake-ups (default true)
 	scriptWatchersAutoStart: boolean; // Start agnostic per-project script wake-up engine with Obsidian
 	scriptWatchersPollIntervalMin: number; // Default check interval in minutes (default 15; per-script override via frontmatter/CLI)
 	scriptWatchersTimeoutSec: number; // Default per-script timeout in seconds (default 60)
@@ -210,6 +216,7 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	dreamInboxFolderId: "",
 	dreamInboxPollIntervalSec: 20,
 	dreamInboxArchiveDir: "",
+	dreamInboxReuseOrchestratorConversation: true,
 	scriptWatchersAutoStart: true,
 	scriptWatchersPollIntervalMin: DEFAULT_SCRIPT_WATCHER_POLL_MIN,
 	scriptWatchersTimeoutSec: DEFAULT_SCRIPT_WATCHER_TIMEOUT_SEC,
@@ -325,6 +332,7 @@ export default class SlideFlowPlugin extends Plugin {
 				folderId: this.settings.dreamInboxFolderId || "",
 				pollIntervalSec: this.settings.dreamInboxPollIntervalSec || 20,
 				archiveDir: this.settings.dreamInboxArchiveDir || "",
+				reuseOrchestratorConversation: this.settings.dreamInboxReuseOrchestratorConversation !== false,
 			}),
 			onFolderIdResolved: (folderId) => {
 				if (folderId && folderId !== this.settings.dreamInboxFolderId) {
@@ -1997,12 +2005,18 @@ export default class SlideFlowPlugin extends Plugin {
 						liveHub,
 						"dream_inbox",
 						formatJobNotesLabel(job.notes),
-						job.orchestratorId || undefined
+						job.orchestratorId || undefined,
+						undefined,
+						undefined,
+						job.baselineStepIndex ?? undefined
 					);
 					continue;
 				}
 				if (conv && conv.runState === "RUN_STATE_IDLE") {
-					const prog = readHubConversationLiveProgress(job.conversationId);
+					const prog = readHubConversationLiveProgress(
+						job.conversationId,
+						job.baselineStepIndex ?? undefined
+					);
 					if (prog.terminalState === "canceled" || prog.terminalState === "error") {
 						const reason = prog.errorDetail || "Conversation interrompue dans Antigravity";
 						await this.activeJobsTracker.completeJob(job.id, 1, reason, {
@@ -2022,7 +2036,10 @@ export default class SlideFlowPlugin extends Plugin {
 							liveHub,
 							"dream_inbox",
 							formatJobNotesLabel(job.notes),
-							job.orchestratorId || undefined
+							job.orchestratorId || undefined,
+							undefined,
+							undefined,
+							job.baselineStepIndex ?? undefined
 						);
 					} else {
 						await this.activeJobsTracker.completeJob(job.id, 0, null, {
@@ -5335,23 +5352,171 @@ export default class SlideFlowPlugin extends Plugin {
 
 		const sentinelScriptPath = ensureDreamInboxSentinelScript(this.getPluginDirAbsPath());
 		const queuePath = getDreamInboxQueuePath(input.archiveDir);
-		const fullPrompt = buildDreamInboxOrchestratorPrompt({
-			orchestratorId: input.orchestratorId,
-			queuePath,
-			sentinelScriptPath,
-			vaultPath: cwd,
-			initialDocs: input.docs,
-		});
+		const baseMaxTurns =
+			typeof this.settings.scriptWatchersMaxTurnsBeforeRotate === "number" &&
+			Number.isFinite(this.settings.scriptWatchersMaxTurnsBeforeRotate) &&
+			this.settings.scriptWatchersMaxTurnsBeforeRotate > 0
+				? Math.round(this.settings.scriptWatchersMaxTurnsBeforeRotate)
+				: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE;
+		const orchestratorMaxTurns = baseMaxTurns * DEFAULT_ORCHESTRATOR_TURNS_MULTIPLIER;
+		const subagentMaxTurns = baseMaxTurns * DEFAULT_SUBAGENT_TURNS_MULTIPLIER;
 
 		const noteStems = input.docs.map((d) => sanitizeArchiveStem(d.fileName, d.fileId));
 		const convTitle = `📥 Dream_Inbox · Orchestrateur`;
 		const jobId = input.jobId;
 		const startedAt = new Date().toISOString();
 		const modelLabel = DREAM_INBOX_ORCHESTRATOR_MODEL;
+		const requestedModelSlug = normalizeHubModelId(modelLabel);
+		const prevConv = input.previousConversation;
 
 		// Primary path: launch directly into the running Antigravity Desktop Hub
 		const liveHub = await this.agyServer.getLiveHub();
 		if (liveHub) {
+			let rotatedReason: string | null = null;
+
+			if (
+				input.reuseConversation &&
+				prevConv &&
+				prevConv.backendMode === "hub" &&
+				prevConv.conversationId
+			) {
+				const prevModelSlug = normalizeHubModelId(prevConv.model);
+				if (prevModelSlug && requestedModelSlug && prevModelSlug !== requestedModelSlug) {
+					rotatedReason = `modèle modifié (${prevModelSlug} → ${requestedModelSlug})`;
+				} else {
+					let existingConv = null;
+					try {
+						existingConv = await getHubConversation(liveHub, prevConv.conversationId);
+					} catch (err: any) {
+						rotatedReason = `vérification Hub impossible (${err?.message || "erreur"})`;
+					}
+
+					if (!rotatedReason) {
+						if (!existingConv) {
+							rotatedReason = "conversation Orchestrateur précédente introuvable sur ce poste";
+						} else if (existingConv.archived) {
+							rotatedReason = "conversation Orchestrateur précédente archivée";
+						} else if (existingConv.projectId && existingConv.projectId !== resolvedProj.id) {
+							rotatedReason = "conversation Orchestrateur précédente dans un autre projet";
+						} else if (existingConv.runState !== "RUN_STATE_IDLE") {
+							rotatedReason = `conversation Orchestrateur précédente déjà active (${existingConv.runState})`;
+						} else {
+							const health = inspectConversationTranscriptHealth(prevConv.conversationId, "hub");
+							const reuseDecision = evaluateConversationReuseDecision(health, {
+								maxTurns: orchestratorMaxTurns,
+								maxCompactions: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
+								preSecondCompactionPct: DEFAULT_PRE_SECOND_COMPACTION_PCT,
+							});
+							if (!reuseDecision.shouldReuse) {
+								rotatedReason = reuseDecision.reason;
+							} else {
+								const nextWakeCount = (prevConv.wakeCount || 1) + 1;
+								const baselineStepIndex = Math.max(0, health.stepIndex);
+								const resumePrompt = buildDreamInboxOrchestratorResumePrompt({
+									orchestratorId: input.orchestratorId,
+									queuePath,
+									sentinelScriptPath,
+									vaultPath: cwd,
+									initialDocs: input.docs,
+									wakeCount: nextWakeCount,
+									reuseSummary: reuseDecision.reason,
+									subagentMaxTurns,
+								});
+								try {
+									await sendHubConversationMessage(liveHub, {
+										conversationId: prevConv.conversationId,
+										title: `${convTitle} (#${nextWakeCount})`,
+										prompt: resumePrompt,
+										jobId,
+									});
+
+									updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
+										conversationId: prevConv.conversationId,
+										backendMode: "hub",
+										jobId,
+									});
+									recordOrchestratorConversation(input.archiveDir, {
+										conversationId: prevConv.conversationId,
+										backendMode: "hub",
+										model: modelLabel,
+										updatedAt: startedAt,
+										wakeCount: nextWakeCount,
+										rotatedReason: null,
+									});
+
+									await this.activeJobsTracker.registerJob({
+										id: jobId,
+										pid: liveHub.pid,
+										cli: "Antigravity Hub",
+										model: modelLabel,
+										status: "running",
+										backendMode: "hub",
+										source: "dream_inbox",
+										orchestratorId: input.orchestratorId,
+										queuedDocCount: noteStems.length,
+										baselineStepIndex,
+										reusedConversation: true,
+										startedAt,
+										commentCount: 0,
+										notes: noteStems,
+										projectName: resolvedProj.name || configuredProject,
+										projectId: existingConv.projectId || resolvedProj.id,
+										conversationId: prevConv.conversationId,
+										instanceId: liveHub.instanceId,
+										liveStep: `🔄 Orchestrateur repris #${nextWakeCount} (${noteStems.length} doc${noteStems.length > 1 ? "s" : ""})`,
+									});
+
+									this.attachHubJobMonitor(
+										jobId,
+										prevConv.conversationId,
+										existingConv.projectId || resolvedProj.id,
+										liveHub,
+										"dream_inbox",
+										formatJobNotesLabel(noteStems),
+										input.orchestratorId,
+										undefined,
+										undefined,
+										baselineStepIndex
+									);
+									this.refreshAgySidebarViews();
+									return {
+										jobId,
+										conversationId: prevConv.conversationId,
+										backendMode: "hub",
+										reusedConversation: true,
+										wakeCount: nextWakeCount,
+										rotatedReason: null,
+									};
+								} catch (err: any) {
+									console.warn(
+										`[SlideFlow DreamInbox] Hub Orchestrator reuse failed (${prevConv.conversationId}), starting fresh conversation:`,
+										err
+									);
+									rotatedReason = `échec reprise Hub (${err?.message || "agentapi indisponible"})`;
+								}
+							}
+						}
+					}
+				}
+			} else if (
+				input.reuseConversation &&
+				prevConv &&
+				prevConv.backendMode !== "hub" &&
+				prevConv.conversationId
+			) {
+				rotatedReason = "conversation Orchestrateur précédente en mode CLI (bascule vers Hub)";
+			}
+
+			const fullPrompt = buildDreamInboxOrchestratorPrompt({
+				orchestratorId: input.orchestratorId,
+				queuePath,
+				sentinelScriptPath,
+				vaultPath: cwd,
+				initialDocs: input.docs,
+				subagentMaxTurns,
+				rotatedReason,
+			});
+
 			const created = await createHubConversation(liveHub, {
 				projectId: resolvedProj.id,
 				title: convTitle,
@@ -5365,6 +5530,14 @@ export default class SlideFlowPlugin extends Plugin {
 				backendMode: "hub",
 				jobId,
 			});
+			recordOrchestratorConversation(input.archiveDir, {
+				conversationId: created.conversationId,
+				backendMode: "hub",
+				model: modelLabel,
+				updatedAt: startedAt,
+				wakeCount: 1,
+				rotatedReason,
+			});
 
 			await this.activeJobsTracker.registerJob({
 				id: jobId,
@@ -5376,6 +5549,7 @@ export default class SlideFlowPlugin extends Plugin {
 				source: "dream_inbox",
 				orchestratorId: input.orchestratorId,
 				queuedDocCount: noteStems.length,
+				reusedConversation: false,
 				startedAt,
 				commentCount: 0,
 				notes: noteStems,
@@ -5383,7 +5557,9 @@ export default class SlideFlowPlugin extends Plugin {
 				projectId: created.projectId,
 				conversationId: created.conversationId,
 				instanceId: created.instanceId,
-				liveStep: `🤖 Orchestrateur démarré (${noteStems.length} doc${noteStems.length > 1 ? "s" : ""})`,
+				liveStep: rotatedReason
+					? `🆕 Orchestrateur neuf (${noteStems.length} doc${noteStems.length > 1 ? "s" : ""})`
+					: `🤖 Orchestrateur démarré (${noteStems.length} doc${noteStems.length > 1 ? "s" : ""})`,
 			});
 
 			this.attachHubJobMonitor(
@@ -5400,19 +5576,80 @@ export default class SlideFlowPlugin extends Plugin {
 				jobId,
 				conversationId: created.conversationId,
 				backendMode: "hub",
+				reusedConversation: false,
+				wakeCount: 1,
+				rotatedReason,
 			};
 		}
 
 		// Fallback CLI path when Antigravity Desktop App is closed (clean template without forced /one-shot prefix)
+		let cliResumeId: string | null = null;
+		let cliRotatedReason: string | null = null;
+		let cliWakeCount = 1;
+		let cliPrompt = "";
+
+		if (
+			input.reuseConversation &&
+			prevConv &&
+			prevConv.backendMode === "cli" &&
+			prevConv.conversationId
+		) {
+			const health = inspectConversationTranscriptHealth(prevConv.conversationId, "cli");
+			const reuseDecision = evaluateConversationReuseDecision(health, {
+				maxTurns: orchestratorMaxTurns,
+				maxCompactions: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE,
+				preSecondCompactionPct: DEFAULT_PRE_SECOND_COMPACTION_PCT,
+			});
+			if (reuseDecision.shouldReuse) {
+				cliResumeId = prevConv.conversationId;
+				cliWakeCount = (prevConv.wakeCount || 1) + 1;
+				cliPrompt = buildDreamInboxOrchestratorResumePrompt({
+					orchestratorId: input.orchestratorId,
+					queuePath,
+					sentinelScriptPath,
+					vaultPath: cwd,
+					initialDocs: input.docs,
+					wakeCount: cliWakeCount,
+					reuseSummary: reuseDecision.reason,
+					subagentMaxTurns,
+				});
+			} else {
+				cliRotatedReason = reuseDecision.reason;
+			}
+		}
+
+		if (!cliPrompt) {
+			cliPrompt = buildDreamInboxOrchestratorPrompt({
+				orchestratorId: input.orchestratorId,
+				queuePath,
+				sentinelScriptPath,
+				vaultPath: cwd,
+				initialDocs: input.docs,
+				subagentMaxTurns,
+				rotatedReason: cliRotatedReason,
+			});
+		}
+
 		const cliTemplate = `agy --model "${modelLabel}" -p "{{COMMENTS}}"`;
-		const parsed = parseCommandTemplate(cliTemplate, fullPrompt);
+		const parsed = parseCommandTemplate(cliTemplate, cliPrompt);
 		const jobsDir = this.activeJobsTracker.ensureJobsLogDir();
 		const fallbackInstanceId = this.agyServer.getSnapshot().instanceId;
 
 		updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
 			backendMode: "cli",
 			jobId,
+			...(cliResumeId ? { conversationId: cliResumeId } : {}),
 		});
+		if (cliResumeId) {
+			recordOrchestratorConversation(input.archiveDir, {
+				conversationId: cliResumeId,
+				backendMode: "cli",
+				model: modelLabel,
+				updatedAt: startedAt,
+				wakeCount: cliWakeCount,
+				rotatedReason: null,
+			});
+		}
 
 		this.liveOwnedJobIds.add(jobId);
 		await this.activeJobsTracker.registerJob({
@@ -5425,6 +5662,7 @@ export default class SlideFlowPlugin extends Plugin {
 			source: "dream_inbox",
 			orchestratorId: input.orchestratorId,
 			queuedDocCount: noteStems.length,
+			reusedConversation: Boolean(cliResumeId),
 			startedAt,
 			commentCount: 0,
 			notes: noteStems,
@@ -5432,15 +5670,19 @@ export default class SlideFlowPlugin extends Plugin {
 			agyLogPath: path.join(jobsDir, `${jobId}.agy.log`),
 			projectName: resolvedProj.name || configuredProject || null,
 			projectId: resolvedProj.id || null,
+			conversationId: cliResumeId,
 			instanceId: fallbackInstanceId,
-			liveStep: "🤖 Démarrage Orchestrateur CLI…",
+			liveStep: cliResumeId
+				? `🔄 Reprise Orchestrateur CLI (#${cliWakeCount})…`
+				: "🤖 Démarrage Orchestrateur CLI…",
 		});
 
-		void runCliCommand(cliTemplate, fullPrompt, {
+		void runCliCommand(cliTemplate, cliPrompt, {
 			cwd,
 			jobsDir,
 			jobId,
 			projectName: resolvedProj.id || configuredProject,
+			resumeConversationId: cliResumeId,
 			disablePerTaskRemoteControl:
 				this.settings.agyServerAutoStart || this.agyServer.getSnapshot().status !== "stopped",
 			onSpawn: (pid) => {
@@ -5455,6 +5697,14 @@ export default class SlideFlowPlugin extends Plugin {
 				void this.activeJobsTracker.updateJobMetadata(jobId, { conversationId }, true);
 				updateActiveOrchestratorMetadata(input.archiveDir, input.orchestratorId, {
 					conversationId,
+				});
+				recordOrchestratorConversation(input.archiveDir, {
+					conversationId,
+					backendMode: "cli",
+					model: modelLabel,
+					updatedAt: new Date().toISOString(),
+					wakeCount: cliWakeCount,
+					rotatedReason: cliRotatedReason,
 				});
 			},
 			onProjectId: (projectId) => {
@@ -5525,7 +5775,14 @@ export default class SlideFlowPlugin extends Plugin {
 			});
 
 		this.refreshAgySidebarViews();
-		return { jobId, conversationId: null, backendMode: "cli" };
+		return {
+			jobId,
+			conversationId: cliResumeId,
+			backendMode: "cli",
+			reusedConversation: Boolean(cliResumeId),
+			wakeCount: cliWakeCount,
+			rotatedReason: cliRotatedReason,
+		};
 	}
 
 	private async launchCliSessionBatches(sessions: CliSessionBatch[]): Promise<boolean> {
@@ -6984,6 +7241,21 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.dreamInboxArchiveDir)
 					.onChange(async (val) => {
 						this.plugin.settings.dreamInboxArchiveDir = val.trim();
+						await this.plugin.saveSettings();
+						this.plugin.onDreamInboxConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Reuse Orchestrator conversation across wake-ups")
+			.setDesc(
+				"Automatically resumes the idle Dream_Inbox Orchestrator conversation on this PC (preserving routing context and existing project subagents) until it reaches 3x the base turn limit or approaches a 2nd compaction, while the Orchestrator monitors and recycles saturated subagents via check-subagents."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.dreamInboxReuseOrchestratorConversation !== false)
+					.onChange(async (val) => {
+						this.plugin.settings.dreamInboxReuseOrchestratorConversation = val;
 						await this.plugin.saveSettings();
 						this.plugin.onDreamInboxConfigChanged();
 					})

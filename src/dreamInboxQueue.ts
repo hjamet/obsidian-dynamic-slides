@@ -32,7 +32,7 @@ export function isPidAlive(pid: number | null | undefined): boolean {
 	}
 }
 
-export const DREAM_INBOX_SENTINEL_VERSION = "2.29.1";
+export const DREAM_INBOX_SENTINEL_VERSION = "2.31.0";
 export const DREAM_INBOX_ORCHESTRATOR_MODEL = "Gemini 4 Neon (XHigh)";
 export const DREAM_INBOX_QUEUE_FILENAME = "_dream_inbox_queue.json";
 export const DREAM_INBOX_SENTINEL_FILENAME = "dream_inbox_sentinel.py";
@@ -81,12 +81,24 @@ export interface ClosedOrchestratorRecord {
 	id: string;
 	closedAt: string;
 	completedIds: string[];
+	conversationId?: string | null;
+	backendMode?: "hub" | "cli";
+}
+
+export interface OrchestratorConversationRecord {
+	conversationId: string;
+	backendMode: "hub" | "cli";
+	model: string;
+	updatedAt: string;
+	wakeCount: number;
+	rotatedReason: string | null;
 }
 
 export interface DreamInboxQueueState {
 	version: 1;
 	activeOrchestrator: ActiveOrchestratorRecord | null;
 	lastClosedOrchestrator: ClosedOrchestratorRecord | null;
+	lastOrchestratorConversation: OrchestratorConversationRecord | null;
 	items: DreamInboxQueueItem[];
 }
 
@@ -103,6 +115,7 @@ function emptyQueueState(): DreamInboxQueueState {
 		version: 1,
 		activeOrchestrator: null,
 		lastClosedOrchestrator: null,
+		lastOrchestratorConversation: null,
 		items: [],
 	};
 }
@@ -234,6 +247,29 @@ function readQueueStateUnlocked(queuePath: string): DreamInboxQueueState {
 	if (!parsed || typeof parsed !== "object") {
 		throw new Error(`Fichier de file Dream_Inbox corrompu (objet JSON attendu) : ${queuePath}`);
 	}
+	const rawLastConv =
+		parsed.lastOrchestratorConversation && typeof parsed.lastOrchestratorConversation === "object"
+			? parsed.lastOrchestratorConversation
+			: null;
+	const lastOrchestratorConversation: OrchestratorConversationRecord | null =
+		rawLastConv && typeof rawLastConv.conversationId === "string" && rawLastConv.conversationId.trim()
+			? {
+					conversationId: rawLastConv.conversationId.trim(),
+					backendMode: rawLastConv.backendMode === "cli" ? "cli" : "hub",
+					model: typeof rawLastConv.model === "string" ? rawLastConv.model.trim() : "",
+					updatedAt: typeof rawLastConv.updatedAt === "string" ? rawLastConv.updatedAt : "",
+					wakeCount:
+						typeof rawLastConv.wakeCount === "number" &&
+						Number.isFinite(rawLastConv.wakeCount) &&
+						rawLastConv.wakeCount >= 1
+							? Math.round(rawLastConv.wakeCount)
+							: 1,
+					rotatedReason:
+						typeof rawLastConv.rotatedReason === "string" && rawLastConv.rotatedReason.trim()
+							? rawLastConv.rotatedReason.trim()
+							: null,
+				}
+			: null;
 	return {
 		version: 1,
 		activeOrchestrator:
@@ -244,6 +280,7 @@ function readQueueStateUnlocked(queuePath: string): DreamInboxQueueState {
 			parsed.lastClosedOrchestrator && typeof parsed.lastClosedOrchestrator === "object"
 				? parsed.lastClosedOrchestrator
 				: null,
+		lastOrchestratorConversation,
 		items: Array.isArray(parsed.items) ? parsed.items : [],
 	};
 }
@@ -278,6 +315,7 @@ function writeQueueStateUnlocked(queuePath: string, state: DreamInboxQueueState)
 		version: 1,
 		activeOrchestrator: state.activeOrchestrator,
 		lastClosedOrchestrator: state.lastClosedOrchestrator,
+		lastOrchestratorConversation: state.lastOrchestratorConversation,
 		items: pruneFinishedItems(state.items),
 	};
 	const tmpPath = `${queuePath}.${process.pid}.${Date.now()}.tmp`;
@@ -537,6 +575,32 @@ export function updateActiveOrchestratorMetadata(
 }
 
 /**
+ * Persists the latest Dream_Inbox Orchestrator conversation handle locally (per-PC off-vault queue)
+ * so subsequent wake-ups can automatically resume the same conversation + project subagents while
+ * it stays within Antigravity's empirical context limits.
+ */
+export function recordOrchestratorConversation(
+	archiveDir: string,
+	record: OrchestratorConversationRecord
+): void {
+	const convId = (record.conversationId || "").trim();
+	if (!convId) return;
+	const queuePath = getDreamInboxQueuePath(archiveDir);
+	withQueueLock(queuePath, () => {
+		const state = readQueueStateUnlocked(queuePath);
+		state.lastOrchestratorConversation = {
+			conversationId: convId,
+			backendMode: record.backendMode === "cli" ? "cli" : "hub",
+			model: (record.model || DREAM_INBOX_ORCHESTRATOR_MODEL).trim(),
+			updatedAt: record.updatedAt || new Date().toISOString(),
+			wakeCount: Math.max(1, Math.round(record.wakeCount || 1)),
+			rotatedReason: record.rotatedReason ? record.rotatedReason.trim() : null,
+		};
+		writeQueueStateUnlocked(queuePath, state);
+	});
+}
+
+/**
  * Rolls back a failed Orchestrator launch BEFORE the conversation started:
  * reverts its claimed items back to `pending` and clears `activeOrchestrator`.
  */
@@ -589,12 +653,26 @@ export function finalizeOrchestratorInQueue(
 		}
 
 		if (state.activeOrchestrator && state.activeOrchestrator.id === orchestratorId) {
+			const closingConvId = state.activeOrchestrator.conversationId || null;
+			const closingBackend = state.activeOrchestrator.backendMode || "hub";
 			state.activeOrchestrator = null;
 			state.lastClosedOrchestrator = {
 				id: orchestratorId,
 				closedAt: nowIso,
 				completedIds,
+				conversationId: closingConvId,
+				backendMode: closingBackend,
 			};
+			if (closingConvId && !state.lastOrchestratorConversation) {
+				state.lastOrchestratorConversation = {
+					conversationId: closingConvId,
+					backendMode: closingBackend,
+					model: DREAM_INBOX_ORCHESTRATOR_MODEL,
+					updatedAt: nowIso,
+					wakeCount: 1,
+					rotatedReason: null,
+				};
+			}
 		}
 
 		writeQueueStateUnlocked(queuePath, state);
@@ -635,9 +713,51 @@ export function ensureDreamInboxSentinelScript(pluginDirAbs: string): string {
 	return path.resolve(scriptPath);
 }
 
+function formatDreamInboxDocLines(docs: DreamInboxQueueItem[]): string {
+	return docs
+		.map(
+			(doc, idx) =>
+				`${idx + 1}. \`${doc.fileName}\` (queue_id: \`${doc.id}\`, drive_id: \`${doc.fileId}\`) -> Archive locale exacte : ${doc.archivedPath}`
+		)
+		.join("\n");
+}
+
+function buildDreamInboxSubagentPaths(vaultPath: string): {
+	resolvedVaultPath: string;
+	oneShotSkillPath: string;
+	projectMemoryCliPath: string;
+} {
+	const resolvedVaultPath = (vaultPath || "").trim();
+	if (!resolvedVaultPath) {
+		throw new Error("vaultPath requis pour construire le prompt de l'Orchestrateur Dream_Inbox.");
+	}
+	return {
+		resolvedVaultPath,
+		oneShotSkillPath: path.join(resolvedVaultPath, "_agents", "skills", "one-shot", "SKILL.md"),
+		projectMemoryCliPath: path.join(
+			resolvedVaultPath,
+			"_agents",
+			"scripts-for-skills",
+			"project_memory_cli.py"
+		),
+	};
+}
+
+function buildSubagentContextCheckCmdTemplate(
+	sentinelScriptPath: string,
+	subagentMaxTurns?: number
+): string {
+	const maxTurnsArg =
+		typeof subagentMaxTurns === "number" && Number.isFinite(subagentMaxTurns) && subagentMaxTurns > 0
+			? ` --max-turns ${Math.round(subagentMaxTurns)}`
+			: "";
+	return `python "${sentinelScriptPath}" check-subagents --ids "<convId1>,<convId2>"${maxTurnsArg}`;
+}
+
 /**
  * Builds the strict Architecture C Orchestrator prompt (zero reformulation, always 1 `self`
- * subagent per project, mandatory background sentinel `wait`, and atomic `close` on shutdown).
+ * subagent per project, mandatory subagent context check before reuse, background sentinel `wait`,
+ * and atomic `close` on shutdown).
  */
 export function buildDreamInboxOrchestratorPrompt(params: {
 	orchestratorId: string;
@@ -645,37 +765,50 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 	sentinelScriptPath: string;
 	vaultPath: string;
 	initialDocs: DreamInboxQueueItem[];
+	subagentMaxTurns?: number;
+	rotatedReason?: string | null;
 }): string {
-	const { orchestratorId, queuePath, sentinelScriptPath, vaultPath, initialDocs } = params;
-	const resolvedVaultPath = (vaultPath || "").trim();
-	if (!resolvedVaultPath) {
-		throw new Error("vaultPath requis pour construire le prompt de l'Orchestrateur Dream_Inbox.");
-	}
-	const oneShotSkillPath = path.join(resolvedVaultPath, "_agents", "skills", "one-shot", "SKILL.md");
-	const projectMemoryCliPath = path.join(
-		resolvedVaultPath,
-		"_agents",
-		"scripts-for-skills",
-		"project_memory_cli.py"
-	);
+	const {
+		orchestratorId,
+		queuePath,
+		sentinelScriptPath,
+		vaultPath,
+		initialDocs,
+		subagentMaxTurns,
+		rotatedReason,
+	} = params;
+	const { resolvedVaultPath, oneShotSkillPath, projectMemoryCliPath } =
+		buildDreamInboxSubagentPaths(vaultPath);
 	const waitCmd = `python "${sentinelScriptPath}" wait --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
 	const closeCmd = `python "${sentinelScriptPath}" close --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
+	const checkSubagentsCmd = buildSubagentContextCheckCmdTemplate(
+		sentinelScriptPath,
+		subagentMaxTurns
+	);
+	const initialDocLines = formatDreamInboxDocLines(initialDocs);
 
-	const initialDocLines = initialDocs
-		.map(
-			(doc, idx) =>
-				`${idx + 1}. \`${doc.fileName}\` (queue_id: \`${doc.id}\`, drive_id: \`${doc.fileId}\`) -> Archive locale exacte : ${doc.archivedPath}`
-		)
-		.join("\n");
+	const headerLines = [
+		"Tu es l'**Orchestrateur Unique Dream_Inbox** lancé à la demande par SlideFlow (Architecture C anti-concurrence).",
+		"Tu ne réalises **JAMAIS** toi-même le travail métier des projets : ton unique rôle est de router chaque document local vers **un unique sous-agent `self` par projet** sans reformuler les consignes d'Henri, de vérifier la taille du contexte de tes sous-agents avant réutilisation (sans lire leurs transcripts), de maintenir la **commande sentinelle** en arrière-plan tant que des sous-agents travaillent, et de te clore atomiquement dès que tous les sous-agents ont fini et que la file locale est vide.",
+	];
+	if (rotatedReason && rotatedReason.trim()) {
+		headerLines.push(
+			"",
+			`🆕 **Nouvelle conversation Orchestrateur démarrée automatiquement par SlideFlow** (rotation du fil précédent : ${rotatedReason.trim()}).`
+		);
+	}
 
 	return [
-		"Tu es l'**Orchestrateur Unique Dream_Inbox** lancé à la demande par SlideFlow (Architecture C anti-concurrence).",
-		"Tu ne réalises **JAMAIS** toi-même le travail métier des projets : ton unique rôle est de router chaque document local vers **un unique sous-agent `self` par projet** sans reformuler les consignes d'Henri, de maintenir la **commande sentinelle** en arrière-plan tant que des sous-agents travaillent, et de te clore atomiquement dès que tous les sous-agents ont fini et que la file locale est vide.",
+		...headerLines,
 		"",
 		"## Paramètres de session",
 		`- Orchestrator ID : \`${orchestratorId}\``,
 		`- Coffre Obsidian : ${resolvedVaultPath}`,
 		`- File locale JSON : ${queuePath}`,
+		`- Commande de contrôle du contexte des sous-agents (sans lire leurs transcripts) :`,
+		"```powershell",
+		checkSubagentsCmd,
+		"```",
 		`- Commande sentinelle (attente de nouveaux documents) :`,
 		"```powershell",
 		waitCmd,
@@ -690,16 +823,19 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		"",
 		"## Protocole impératif (à respecter strictement)",
 		"",
-		"### 1. Routage initial & règle « 1 projet = 1 sous-agent `self`, zéro reformulation »",
+		"### 1. Routage initial, contrôle contexte sous-agents & règle « 1 projet = 1 sous-agent `self`, zéro reformulation »",
 		"1. Lis chaque fichier archive local ci-dessus via `read_file` **uniquement** pour identifier le ou les projets cibles (ne fais aucune exploration lourde de code ou de notes).",
 		"2. Tiens en mémoire ta table `projet -> { conversationId, busy: true/false }`.",
-		"3. Pour **chaque projet cible** (même s'il n'y a qu'un seul document et un seul projet) :",
-		"   - **Nouveau projet** : lance un sous-agent dédié via `invoke_subagent` avec `TypeName: \"self\"`, `Model: \"inherit\"`, `Role: \"One-Shot <NomProjet>\"` — **`Model: \"inherit\"` est STRICTEMENT OBLIGATOIRE** (interdiction absolue de `flash`, `flash_lite`, `pro` ou d'omettre `Model`, afin que chaque sous-agent hérite exactement de `Gemini 4 Neon (XHigh)`).",
-		"   - **Projet déjà ouvert dans cette session** (que le sous-agent soit encore en cours OU au repos après un document précédent) : **ne lance JAMAIS un second sous-agent** — envoie-lui directement le nouveau document via `send_message(Recipient=<conversationId>, Message=...)` et marque-le `busy: true`.",
-		"4. **Interdiction absolue de reformuler les consignes d'Henri** (pour éviter toute déviation) : transmets au sous-agent **uniquement** le chemin absolu exact du fichier archive local et cette formule minimale :",
-		"   - Pour un `invoke_subagent` initial :",
+		"3. **Avant d'envoyer un `send_message` à un ou plusieurs sous-agents déjà ouverts** (sur relance, réveil sentinelle ou clôture tardive) : exécute **obligatoirement** la commande `check-subagents` en mode synchrone (`WaitMsBeforeAsync: 5000`) avec leurs `conversationId` — **ne lis JAMAIS leurs transcripts** :",
+		"   - Si le script renvoie `\"action\": \"REUSE\"` (cas normal) : réutilise le sous-agent existant via `send_message(Recipient=<conversationId>, Message=...)` et marque-le `busy: true` (si `send_message` échoue parce que le sous-agent n'est plus joignable, relance immédiatement un nouveau sous-agent `self` avec `Model: \"inherit\"`).",
+		"   - Si le script renvoie `\"action\": \"ROTATE\"` (cas exceptionnel où le sous-agent dépasse sa capacité maximale de contexte) : **n'envoie pas de `send_message` à ce sous-agent saturé** ; lance un **nouveau** sous-agent dédié via `invoke_subagent` (`TypeName: \"self\"`, `Model: \"inherit\"`, `Role: \"One-Shot <NomProjet>\"`) avec la formule initiale `/one-shot` ci-dessous et remplace son `conversationId` dans ta table (inutile de tuer l'ancien sous-agent inactif).",
+		"4. Pour **chaque projet cible** (même s'il n'y a qu'un seul document et un seul projet) :",
+		"   - **Nouveau projet (ou sous-agent recyclé `ROTATE`)** : lance un sous-agent dédié via `invoke_subagent` avec `TypeName: \"self\"`, `Model: \"inherit\"`, `Role: \"One-Shot <NomProjet>\"` — **`Model: \"inherit\"` est STRICTEMENT OBLIGATOIRE** (interdiction absolue de `flash`, `flash_lite`, `pro` ou d'omettre `Model`, afin que chaque sous-agent hérite exactement de `Gemini 4 Neon (XHigh)`).",
+		"   - **Projet déjà ouvert et validé `REUSE` par `check-subagents`** (en cours ou au repos) : envoie-lui directement le nouveau document via `send_message(Recipient=<conversationId>, Message=...)` et marque-le `busy: true`.",
+		"5. **Interdiction absolue de reformuler les consignes d'Henri** (pour éviter toute déviation) : transmets au sous-agent **uniquement** le chemin absolu exact du fichier archive local et cette formule minimale :",
+		"   - Pour un `invoke_subagent` initial (ou un nouveau sous-agent lancé après `ROTATE`) :",
 		`     > Applique intégralement le skill \`/one-shot\` (\`${oneShotSkillPath}\`) en totale autonomie pour le projet **<NomProjet>**. Consulte intégralement le fichier local \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow : aucune action Drive requise) et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** : (1) exécute les demandes et conserve les citations verbatim exactes d'Henri avec cette archive locale comme source primaire ; (2) mets **obligatoirement** à jour les notes Obsidian concernées (Note Maîtresse, sous-notes, fiche partagée \`/briefing\` si existante, et section \`## 🚀 Quelles Sont les Prochaines Étapes ?\` en \`- [ ] 🚨 / ⚠️ / 🔵\`) ; (3) exécute **obligatoirement** la clôture Project Memory \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` en choisissant \`<action>\` selon le feedback explicitement indiqué par Henri dans le document (\`à l'aise\` -> \`less-often\`, \`ok\` -> \`ok\`, \`stressé\`/\`urgence\` -> \`more-often\`/\`emergency\`, \`terminé\` -> \`finished\`) ou, à défaut, par évaluation lucide et objective de la marge calendaire et des blocages selon \`one-shot/SKILL.md\` et \`project-memory/SKILL.md\` (si la note cible est archivée \`#done\`, clôturer le projet actif parent pertinent et le préciser). Ne traite pas les parties destinées à d'autres projets, ne pose aucune question (\`ask_question\` banni), et si tu invoques exceptionnellement un sous-agent de réflexion/code, utilise impérativement \`Model: "inherit"\` (jamais \`flash\`, \`flash_lite\` ni \`pro\`).`,
-		"   - Pour un `send_message` de suivi sur un sous-agent déjà existant :",
+		"   - Pour un `send_message` de suivi sur un sous-agent existant (`REUSE`) :",
 		`     > Nouveau document Dream_Inbox arrivé pour ton projet **<NomProjet>** : \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow). Consulte intégralement ce fichier local et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** en mode \`/one-shot\` : citations verbatim avec l'archive locale comme source primaire sans reformulation, mise à jour **obligatoire** des notes Obsidian concernées (Note Maîtresse, sous-notes, roadmap \`- [ ]\`), et nouvelle clôture **obligatoire** \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` (le watermark \`last_step\` dédoublonne automatiquement les tours précédents ; choisir \`<action>\` selon le feedback d'Henri ou l'évaluation objective de marge/friction).`,
 		"",
 		"### 2. Lancement immédiat de la commande sentinelle en arrière-plan",
@@ -708,13 +844,13 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		`   ${waitCmd}`,
 		"   ```",
 		"2. Mémorise le `TaskId` retourné si la commande passe en arrière-plan.",
-		"3. Si la commande `wait` termine immédiatement (avant 500 ms) avec `\"status\": \"NEW_DOCUMENTS\"`, traite et route immédiatement ces nouveaux documents vers leurs sous-agents projet, puis **relance aussitôt la commande `wait`**.",
+		"3. Si la commande `wait` termine immédiatement (avant 500 ms) avec `\"status\": \"NEW_DOCUMENTS\"`, traite et route immédiatement ces nouveaux documents vers leurs sous-agents projet (en contrôlant d'abord le contexte via `check-subagents` pour tout sous-agent existant), puis **relance aussitôt la commande `wait`**.",
 		"4. Dès que tes sous-agents travaillent et que la sentinelle `wait` tourne en arrière-plan, **arrête d'appeler des outils (termine ton tour)** afin de dormir à 0 token jusqu'au prochain réveil réactif d'Antigravity.",
 		"",
 		"### 3. Gestion des réveils réactifs",
-		"- **Réveil par la sentinelle (`\"status\": \"NEW_DOCUMENTS\"`)** : lis chaque nouveau fichier archive listé dans `documents[].archivedPath`, route chaque projet vers son sous-agent dédié (`send_message` si existant, sinon `invoke_subagent` avec `TypeName: \"self\"` et `Model: \"inherit\"` obligatoire — jamais `flash`, `flash_lite` ni `pro` — toujours sans reformuler), **relance immédiatement la commande sentinelle `wait`**, puis termine ton tour.",
+		"- **Réveil par la sentinelle (`\"status\": \"NEW_DOCUMENTS\"`)** : lis chaque nouveau fichier archive listé dans `documents[].archivedPath`, contrôle systématiquement le contexte des sous-agents déjà ouverts ciblés via `check-subagents` (sans lire leurs transcripts), route chaque projet vers son sous-agent dédié (`send_message` si `REUSE`, sinon nouveau `invoke_subagent` avec `TypeName: \"self\"` et `Model: \"inherit\"` obligatoire — jamais `flash`, `flash_lite` ni `pro` — toujours sans reformuler), **relance immédiatement la commande sentinelle `wait`**, puis termine ton tour.",
 		"- **Réveil par la sentinelle (`\"status\": \"HEARTBEAT_TIMEOUT\"`)** : vérifie s'il reste au moins un sous-agent `busy` (et contrôle au besoin via `manage_subagents(Action=\"list\")`). Si au moins un sous-agent travaille encore, **relance immédiatement la commande `wait`** et termine ton tour ; sinon passe à l'étape 4 (Clôture propre).",
-		"- **Réveil par la fin d'un sous-agent projet** : marque ce projet `busy: false` (ne tue pas le sous-agent afin de pouvoir le réutiliser par `send_message` si un nouveau document arrive avant la fin globale) et note son bilan.",
+		"- **Réveil par la fin d'un sous-agent projet** : marque ce projet `busy: false` (ne tue pas le sous-agent afin de pouvoir le réutiliser par `send_message` lors d'un prochain document ou d'une reprise de l'Orchestrateur) et note son bilan.",
 		"  - S'il reste **au moins un autre sous-agent `busy`** : vérifie que la sentinelle tourne toujours (relance `wait` seulement si elle n'est plus active) et termine ton tour.",
 		"  - Si c'était le **DERNIER sous-agent `busy`** (tous les sous-agents ont terminé) : passe immédiatement à l'étape 4 (Clôture propre).",
 		"",
@@ -725,8 +861,77 @@ export function buildDreamInboxOrchestratorPrompt(params: {
 		`   ${closeCmd}`,
 		"   ```",
 		"3. Lis sa sortie JSON :",
-		"   - Si `\"status\": \"NEW_DOCUMENTS\"` : un document est arrivé à la dernière seconde ! **Ne te clos pas** : route ces documents vers leurs sous-agents (`send_message` si existant, sinon `invoke_subagent` avec `TypeName: \"self\"` et `Model: \"inherit\"` obligatoire), relance `wait`, et poursuis.",
+		"   - Si `\"status\": \"NEW_DOCUMENTS\"` : un document est arrivé à la dernière seconde ! **Ne te clos pas** : contrôle les sous-agents existants ciblés via `check-subagents`, route ces documents (`send_message` si `REUSE`, sinon `invoke_subagent` avec `TypeName: \"self\"` et `Model: \"inherit\"` obligatoire), relance `wait`, et poursuis.",
 		"   - Si `\"status\": \"CLOSED_CLEAN\"` : tout est traité et la file est vide. Affiche un récapitulatif ultra-concis listant uniquement les documents traités, les sous-agents projet utilisés et les tâches `- [ ]` remontées par les sous-agents, puis arrête-toi proprement.",
+	].join("\n");
+}
+
+/**
+ * Builds the concise follow-up wake-up prompt sent via `agentapi send-message` (or `agy --conversation`)
+ * when SlideFlow automatically resumes an existing idle Dream_Inbox Orchestrator conversation.
+ * Supplies the fresh cycle's `orchestratorId`, updated `wait`/`close` commands, and mandatory
+ * `check-subagents` check before reusing any existing project subagent.
+ */
+export function buildDreamInboxOrchestratorResumePrompt(params: {
+	orchestratorId: string;
+	queuePath: string;
+	sentinelScriptPath: string;
+	vaultPath: string;
+	initialDocs: DreamInboxQueueItem[];
+	wakeCount: number;
+	reuseSummary: string;
+	subagentMaxTurns?: number;
+}): string {
+	const {
+		orchestratorId,
+		queuePath,
+		sentinelScriptPath,
+		vaultPath,
+		initialDocs,
+		wakeCount,
+		reuseSummary,
+		subagentMaxTurns,
+	} = params;
+	const { oneShotSkillPath, projectMemoryCliPath } = buildDreamInboxSubagentPaths(vaultPath);
+	const waitCmd = `python "${sentinelScriptPath}" wait --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
+	const closeCmd = `python "${sentinelScriptPath}" close --queue "${queuePath}" --orchestrator-id "${orchestratorId}"`;
+	const checkSubagentsCmd = buildSubagentContextCheckCmdTemplate(
+		sentinelScriptPath,
+		subagentMaxTurns
+	);
+	const docLines = formatDreamInboxDocLines(initialDocs);
+
+	return [
+		`🔄 **Reprise automatique de l'Orchestrateur Dream_Inbox par SlideFlow** (cycle #${wakeCount} sur ce fil · ${reuseSummary}).`,
+		"Ton contexte d'orchestration et ta table des sous-agents projet précédents sont conservés. **ATTENTION** : ce nouveau cycle utilise un nouvel `orchestratorId` — utilise **impérativement** les nouvelles commandes `wait` et `close` ci-dessous.",
+		"",
+		"## Nouveaux paramètres de ce cycle",
+		`- Nouvel Orchestrator ID : \`${orchestratorId}\``,
+		`- Contrôle obligatoire du contexte des sous-agents existants (avant tout \`send_message\`, sans lire leurs transcripts) :`,
+		"```powershell",
+		checkSubagentsCmd,
+		"```",
+		`- Nouvelle commande sentinelle (\`WaitMsBeforeAsync: 500\`, \`IsDaemon: false\`) :`,
+		"```powershell",
+		waitCmd,
+		"```",
+		`- Nouvelle commande de clôture atomique (\`WaitMsBeforeAsync: 5000\`) :`,
+		"```powershell",
+		closeCmd,
+		"```",
+		"",
+		"## Nouveau(x) document(s) Dream_Inbox réclamé(s) pour ce cycle",
+		docLines,
+		"",
+		"## Actions immédiates",
+		"1. Lis uniquement les nouveaux fichiers archive ci-dessus via `read_file` pour identifier les projets cibles.",
+		"2. Pour chaque projet ciblé disposant déjà d'un sous-agent dans ta table (au besoin vérifie les sous-agents vivants via `manage_subagents(Action=\"list\")`), exécute **obligatoirement** `check-subagents --ids \"...\"` en mode synchrone (`WaitMsBeforeAsync: 5000`) sans lire leurs transcripts :",
+		"   - Si `\"action\": \"REUSE\"` : envoie le nouveau document au sous-agent existant via `send_message(Recipient=<conversationId>, Message=...)` avec cette formule minimale (sans reformuler) et marque-le `busy: true` (en cas d'erreur `send_message`, lance immédiatement un nouveau sous-agent `self` avec `Model: \"inherit\"`) :",
+		`     > Nouveau document Dream_Inbox arrivé pour ton projet **<NomProjet>** : \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow). Consulte intégralement ce fichier local et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** en mode \`/one-shot\` : citations verbatim avec l'archive locale comme source primaire sans reformulation, mise à jour **obligatoire** des notes Obsidian concernées (Note Maîtresse, sous-notes, roadmap \`- [ ]\`), et nouvelle clôture **obligatoire** \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` (le watermark \`last_step\` dédoublonne automatiquement les tours précédents ; choisir \`<action>\` selon le feedback d'Henri ou l'évaluation objective de marge/friction).`,
+		"   - Si `\"action\": \"ROTATE\"` (contexte saturé) ou projet nouveau : lance un **nouveau** sous-agent via `invoke_subagent(TypeName=\"self\", Model=\"inherit\", Role=\"One-Shot <NomProjet>\")` (**`Model: \"inherit\"` STRICTEMENT OBLIGATOIRE**, jamais `flash`/`flash_lite`/`pro`), mets à jour ta table `projet -> { conversationId, busy: true }`, et transmets cette formule initiale (sans reformuler) :",
+		`     > Applique intégralement le skill \`/one-shot\` (\`${oneShotSkillPath}\`) en totale autonomie pour le projet **<NomProjet>**. Consulte intégralement le fichier local \`<archivedPath>\` (déjà archivé hors coffre et retiré de Google Drive par SlideFlow : aucune action Drive requise) et traite toute la partie qui concerne uniquement ton projet **<NomProjet>** : (1) exécute les demandes et conserve les citations verbatim exactes d'Henri avec cette archive locale comme source primaire ; (2) mets **obligatoirement** à jour les notes Obsidian concernées (Note Maîtresse, sous-notes, fiche partagée \`/briefing\` si existante, et section \`## 🚀 Quelles Sont les Prochaines Étapes ?\` en \`- [ ] 🚨 / ⚠️ / 🔵\`) ; (3) exécute **obligatoirement** la clôture Project Memory \`python "${projectMemoryCliPath}" feedback "<NomProjet>" <action> --transcript auto --keep-diff\` en choisissant \`<action>\` selon le feedback explicitement indiqué par Henri dans le document (\`à l'aise\` -> \`less-often\`, \`ok\` -> \`ok\`, \`stressé\`/\`urgence\` -> \`more-often\`/\`emergency\`, \`terminé\` -> \`finished\`) ou, à défaut, par évaluation lucide et objective de la marge calendaire et des blocages selon \`one-shot/SKILL.md\` et \`project-memory/SKILL.md\` (si la note cible est archivée \`#done\`, clôturer le projet actif parent pertinent et le préciser). Ne traite pas les parties destinées à d'autres projets, ne pose aucune question (\`ask_question\` banni), et si tu invoques exceptionnellement un sous-agent de réflexion/code, utilise impérativement \`Model: "inherit"\` (jamais \`flash\`, \`flash_lite\` ni \`pro\`).`,
+		"3. Aussitôt après le routage, lance la **nouvelle** commande sentinelle `wait` ci-dessus en arrière-plan (`WaitMsBeforeAsync: 500`, `IsDaemon: false`) puis termine ton tour pour dormir à 0 token.",
+		"4. Quand tous les sous-agents `busy` de ce cycle ont terminé, arrête la sentinelle et exécute la **nouvelle** commande `close` ci-dessus.",
 	].join("\n");
 }
 
@@ -890,6 +1095,7 @@ def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
             "version": 1,
             "activeOrchestrator": None,
             "lastClosedOrchestrator": None,
+            "lastOrchestratorConversation": None,
             "items": [],
         }
     last_err: Optional[Exception] = None
@@ -901,6 +1107,7 @@ def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
                     "version": 1,
                     "activeOrchestrator": None,
                     "lastClosedOrchestrator": None,
+                    "lastOrchestratorConversation": None,
                     "items": [],
                 }
             parsed = json.loads(raw)
@@ -910,6 +1117,7 @@ def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
                 "version": 1,
                 "activeOrchestrator": parsed.get("activeOrchestrator") if isinstance(parsed.get("activeOrchestrator"), dict) else None,
                 "lastClosedOrchestrator": parsed.get("lastClosedOrchestrator") if isinstance(parsed.get("lastClosedOrchestrator"), dict) else None,
+                "lastOrchestratorConversation": parsed.get("lastOrchestratorConversation") if isinstance(parsed.get("lastOrchestratorConversation"), dict) else None,
                 "items": parsed.get("items") if isinstance(parsed.get("items"), list) else [],
             }
         except FileNotFoundError:
@@ -917,6 +1125,7 @@ def read_state_unlocked(queue_path: Path) -> Dict[str, Any]:
                 "version": 1,
                 "activeOrchestrator": None,
                 "lastClosedOrchestrator": None,
+                "lastOrchestratorConversation": None,
                 "items": [],
             }
         except (PermissionError, json.JSONDecodeError) as exc:
@@ -942,6 +1151,7 @@ def write_state_unlocked(queue_path: Path, state: Dict[str, Any]) -> None:
         "version": 1,
         "activeOrchestrator": state.get("activeOrchestrator"),
         "lastClosedOrchestrator": state.get("lastClosedOrchestrator"),
+        "lastOrchestratorConversation": state.get("lastOrchestratorConversation"),
         "items": prune_finished_items(state.get("items", [])),
     }
     tmp_path = Path(f"{queue_path}.{os.getpid()}.{int(time.time() * 1000)}.tmp")
@@ -1132,12 +1342,25 @@ def cmd_close(queue_path: Path, orchestrator_id: str, ack_csv: str) -> int:
 
         orch = state.get("activeOrchestrator")
         if isinstance(orch, dict) and orch.get("id") == orchestrator_id:
+            closing_conv_id = orch.get("conversationId")
+            closing_backend = orch.get("backendMode") or "hub"
             state["activeOrchestrator"] = None
             state["lastClosedOrchestrator"] = {
                 "id": orchestrator_id,
                 "closedAt": now_iso,
                 "completedIds": completed_ids,
+                "conversationId": closing_conv_id,
+                "backendMode": closing_backend,
             }
+            if closing_conv_id and not state.get("lastOrchestratorConversation"):
+                state["lastOrchestratorConversation"] = {
+                    "conversationId": closing_conv_id,
+                    "backendMode": closing_backend,
+                    "model": "Gemini 4 Neon (XHigh)",
+                    "updatedAt": now_iso,
+                    "wakeCount": 1,
+                    "rotatedReason": None,
+                }
 
         write_state_unlocked(queue_path, state)
 
@@ -1149,9 +1372,190 @@ def cmd_close(queue_path: Path, orchestrator_id: str, ack_csv: str) -> int:
     return 0
 
 
+def _empirical_context_limit_tokens(model_id: Optional[str], observed_compaction_tokens: int) -> int:
+    m = (model_id or "").lower()
+    if any(k in m for k in ("gemini-4", "neon", "carbon", "hydrogen", "orchestrator")):
+        base_limit = 512_000
+    elif "claude" in m:
+        base_limit = 200_000
+    else:
+        base_limit = 256_000
+    return max(base_limit, int(observed_compaction_tokens or 0))
+
+
+def _resolve_transcript_path(
+    conv_id: str,
+    backend: str = "auto",
+    brain_dir_override: Optional[str] = None,
+) -> Optional[Path]:
+    candidates: List[Path] = []
+    if brain_dir_override:
+        base = Path(brain_dir_override)
+        candidates.append(base / conv_id / ".system_generated" / "logs" / "transcript.jsonl")
+        candidates.append(base / conv_id / "transcript.jsonl")
+    else:
+        home = Path.home()
+        roots: List[Path] = []
+        if backend in ("auto", "hub"):
+            roots.append(home / ".gemini" / "antigravity" / "brain")
+        if backend in ("auto", "cli"):
+            roots.append(home / ".gemini" / "antigravity-cli" / "brain")
+        for r in roots:
+            candidates.append(r / conv_id / ".system_generated" / "logs" / "transcript.jsonl")
+            candidates.append(r / conv_id / "transcript.jsonl")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def inspect_subagent_context(
+    conv_id: str,
+    max_compactions: int = 2,
+    pre_second_compaction_pct: float = 80.0,
+    max_turns: int = 160,
+    backend: str = "auto",
+    brain_dir_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    tpath = _resolve_transcript_path(conv_id, backend=backend, brain_dir_override=brain_dir_override)
+    if tpath is None:
+        return {
+            "conversation_id": conv_id,
+            "exists": False,
+            "model": None,
+            "planner_turns": 0,
+            "compactions": 0,
+            "last_context_tokens": 0,
+            "peak_context_tokens": 0,
+            "context_limit_tokens": 512_000,
+            "context_pct": 0.0,
+            "effective_load_pct": 0.0,
+            "transcript_bytes": 0,
+            "transcript_full_bytes": 0,
+            "action": "ROTATE",
+            "reason": "transcript introuvable sur ce poste",
+        }
+
+    transcript_bytes = tpath.stat().st_size
+    full_path = tpath.parent / "transcript_full.jsonl"
+    transcript_full_bytes = full_path.stat().st_size if full_path.is_file() else transcript_bytes
+
+    planner_turns = 0
+    compactions = 0
+    last_ctx = 0
+    peak_ctx = 0
+    observed_compaction_tokens = 0
+    last_model: Optional[str] = None
+
+    with tpath.open("r", encoding="utf-8", errors="ignore") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            ltype = str(obj.get("type") or "").upper()
+            if ltype == "PLANNER_RESPONSE":
+                planner_turns += 1
+                inp = int(obj.get("input_tokens") or 0)
+                cache = int(obj.get("cache_read_tokens") or 0)
+                ctx = inp + cache
+                if ctx > 0:
+                    last_ctx = ctx
+                    if ctx > peak_ctx:
+                        peak_ctx = ctx
+                mdl = obj.get("model")
+                if isinstance(mdl, str) and mdl.strip():
+                    last_model = mdl.strip()
+            elif ltype == "CHECKPOINT":
+                if "compaction" in str(obj.get("content") or "").lower():
+                    compactions += 1
+                    if last_ctx > observed_compaction_tokens:
+                        observed_compaction_tokens = last_ctx
+
+    limit_tokens = _empirical_context_limit_tokens(last_model, observed_compaction_tokens)
+    context_pct = round((last_ctx * 100.0) / limit_tokens, 1) if limit_tokens > 0 else 0.0
+    effective_load_pct = round(compactions * 100.0 + context_pct, 1)
+    limit_k = int(round(limit_tokens / 1000.0))
+
+    if compactions >= max_compactions:
+        action = "ROTATE"
+        reason = f"{compactions} compactions (>= {max_compactions}, dégradation résumé-de-résumé)"
+    elif compactions >= 1 and pre_second_compaction_pct > 0 and context_pct >= pre_second_compaction_pct:
+        action = "ROTATE"
+        reason = f"1 compaction + fenêtre active à {context_pct}% (>= {pre_second_compaction_pct}% de {limit_k}k : 2e compaction imminente)"
+    elif max_turns > 0 and planner_turns > max_turns:
+        action = "ROTATE"
+        reason = f"{planner_turns} tours LLM > plafond exceptionnel {max_turns}"
+    else:
+        action = "REUSE"
+        reason = f"OK ({context_pct}% de {limit_k}k · {compactions} compaction(s) · {planner_turns}/{max_turns} tours)"
+
+    return {
+        "conversation_id": conv_id,
+        "exists": True,
+        "model": last_model,
+        "planner_turns": planner_turns,
+        "compactions": compactions,
+        "last_context_tokens": last_ctx,
+        "peak_context_tokens": peak_ctx,
+        "context_limit_tokens": limit_tokens,
+        "context_pct": context_pct,
+        "effective_load_pct": effective_load_pct,
+        "transcript_bytes": transcript_bytes,
+        "transcript_full_bytes": transcript_full_bytes,
+        "action": action,
+        "reason": reason,
+    }
+
+
+def cmd_check_subagents(
+    raw_ids: List[str],
+    max_compactions: int,
+    pre_second_compaction_pct: float,
+    max_turns: int,
+    backend: str,
+    brain_dir_override: Optional[str],
+) -> int:
+    ids: List[str] = []
+    seen = set()
+    for chunk in raw_ids:
+        for tok in (chunk or "").split(","):
+            cid = tok.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+    if not ids:
+        raise ValueError("--ids doit contenir au moins un conversationId de sous-agent.")
+
+    results = [
+        inspect_subagent_context(
+            cid,
+            max_compactions=max_compactions,
+            pre_second_compaction_pct=pre_second_compaction_pct,
+            max_turns=max_turns,
+            backend=backend,
+            brain_dir_override=brain_dir_override,
+        )
+        for cid in ids
+    ]
+    print(json.dumps({
+        "status": "OK",
+        "thresholds": {
+            "max_compactions": max_compactions,
+            "pre_second_compaction_pct": pre_second_compaction_pct,
+            "max_turns": max_turns,
+        },
+        "subagents": results,
+    }, ensure_ascii=False))
+    return 0
+
+
 def cmd_status(queue_path: Path) -> int:
     if not queue_path.is_file():
-        print(json.dumps({"exists": False, "activeOrchestrator": None, "pending": 0, "assigned": 0}, ensure_ascii=False))
+        print(json.dumps({"exists": False, "activeOrchestrator": None, "lastOrchestratorConversation": None, "pending": 0, "assigned": 0}, ensure_ascii=False))
         return 0
     with queue_lock(queue_path):
         state = read_state_unlocked(queue_path)
@@ -1162,6 +1566,7 @@ def cmd_status(queue_path: Path) -> int:
     print(json.dumps({
         "exists": True,
         "activeOrchestrator": orch,
+        "lastOrchestratorConversation": state.get("lastOrchestratorConversation"),
         "sentinelAlive": sentinel_alive,
         "pendingCount": len(pending),
         "assignedCount": len(assigned),
@@ -1198,7 +1603,34 @@ def main() -> int:
     p_status = sub.add_parser("status", help="Inspect current Dream_Inbox queue state")
     p_status.add_argument("--queue", required=True)
 
+    p_check = sub.add_parser(
+        "check-subagents",
+        help="Check subagent context occupancy (%) and transcript size without reading content",
+    )
+    p_check.add_argument("--ids", action="append", required=True, help="Comma-separated subagent conversationId(s)")
+    p_check.add_argument("--max-compactions", type=int, default=2, help="Max compactions before ROTATE (default 2)")
+    p_check.add_argument(
+        "--pre-second-compaction-pct",
+        type=float,
+        default=80.0,
+        help="Rotate when compactions==1 and active context_pct >= threshold (default 80.0)",
+    )
+    p_check.add_argument("--max-turns", type=int, default=160, help="Exceptional turn ceiling before ROTATE (default 160)")
+    p_check.add_argument("--backend", choices=("auto", "hub", "cli"), default="auto")
+    p_check.add_argument("--brain-dir", default=None, help="Optional override brain directory")
+
     args = parser.parse_args()
+
+    if args.command == "check-subagents":
+        return cmd_check_subagents(
+            args.ids,
+            max_compactions=max(1, int(args.max_compactions)),
+            pre_second_compaction_pct=float(args.pre_second_compaction_pct),
+            max_turns=max(0, int(args.max_turns)),
+            backend=args.backend,
+            brain_dir_override=args.brain_dir,
+        )
+
     queue_path = Path(args.queue).resolve()
 
     if args.command == "wait":

@@ -20,7 +20,7 @@ import * as fs from "fs";
 import * as http from "http";
 import * as os from "os";
 import * as path from "path";
-import { isPidAlive } from "./activeJobsTracker";
+import { isPidAlive } from "./dreamInboxQueue";
 
 export interface AntigravityHubInfo {
 	pid: number;
@@ -60,6 +60,10 @@ export interface ConversationTranscriptHealth {
 	stepIndex: number;
 	lastContextTokens: number;
 	peakContextTokens: number;
+	observedCompactionTokens: number;
+	contextLimitTokens: number;
+	contextPct: number;
+	effectiveLoadPct: number;
 	lastModel: string | null;
 	transcriptSizeBytes: number;
 }
@@ -83,6 +87,53 @@ export const DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE = 80;
  * summary-of-summary degradation, regardless of model window size (200k Claude, 512k Gemini, 1M+).
  */
 export const DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE = 2;
+
+/**
+ * Pre-2nd-compaction fill ceiling (%): once a conversation has already compacted once, rotating
+ * at >= 80% of its active compaction window prevents the next `/one-shot` task (median delta ~20%
+ * of 512k across 43 Dream_Inbox subagents) from triggering a lossy 2nd summary-of-summary compaction.
+ */
+export const DEFAULT_PRE_SECOND_COMPACTION_PCT = 80;
+
+/**
+ * Empirical turn multipliers derived from real Antigravity telemetry (n=732 convs / 15 Orchestrators / 43 subagents):
+ * - Pure Dream_Inbox Orchestrator (~2.5k tok/turn vs ~7k tok/turn for workers, ~3x lighter) -> 3x base (240 turns).
+ * - Dream_Inbox project subagent (exceptional recycling only: p95 of 43 subagents) -> 2x base (160 turns).
+ */
+export const DEFAULT_ORCHESTRATOR_TURNS_MULTIPLIER = 3;
+export const DEFAULT_SUBAGENT_TURNS_MULTIPLIER = 2;
+
+/**
+ * Resolves the empirical Antigravity auto-compaction context ceiling (tokens) for a model family.
+ * Empirically measured across 83 real compactions on this workspace:
+ * - Gemini 4 family (`neon`, `carbon`, `hydrogen`, `orchestrator`): 512,000 tokens (n=41, med=510,035, max=512,424)
+ * - Claude family (`claude-*`): 200,000 tokens
+ * - Legacy / unknown models (`gemini-3*`, etc.): 256,000 tokens (n=42, med=255,874)
+ * If a transcript already recorded a higher pre-compaction token count (`observedCompactionTokens`),
+ * honors that observed ceiling dynamically so future Antigravity window upgrades adapt automatically.
+ */
+export function getEmpiricalContextWindowTokens(
+	modelId: string | null | undefined,
+	observedCompactionTokens: number = 0
+): number {
+	const m = (modelId || "").toLowerCase();
+	let baseLimit = 256_000;
+	if (
+		m.includes("gemini-4") ||
+		m.includes("neon") ||
+		m.includes("carbon") ||
+		m.includes("hydrogen") ||
+		m.includes("orchestrator")
+	) {
+		baseLimit = 512_000;
+	} else if (m.includes("claude")) {
+		baseLimit = 200_000;
+	}
+	if (observedCompactionTokens > baseLimit) {
+		return observedCompactionTokens;
+	}
+	return baseLimit;
+}
 
 export interface HubTranscriptProgress {
 	liveStep: string | null;
@@ -661,6 +712,10 @@ export function inspectConversationTranscriptHealth(
 		stepIndex: -1,
 		lastContextTokens: 0,
 		peakContextTokens: 0,
+		observedCompactionTokens: 0,
+		contextLimitTokens: getEmpiricalContextWindowTokens(null),
+		contextPct: 0,
+		effectiveLoadPct: 0,
 		lastModel: null,
 		transcriptSizeBytes: 0,
 	};
@@ -683,6 +738,7 @@ export function inspectConversationTranscriptHealth(
 	let maxStepIndex = -1;
 	let lastContextTokens = 0;
 	let peakContextTokens = 0;
+	let observedCompactionTokens = 0;
 	let lastModel: string | null = null;
 
 	for (const line of raw.split(/\r?\n/)) {
@@ -716,9 +772,19 @@ export function inspectConversationTranscriptHealth(
 			const content = String(obj.content || "").toLowerCase();
 			if (content.includes("compaction")) {
 				compactionCount++;
+				if (lastContextTokens > observedCompactionTokens) {
+					observedCompactionTokens = lastContextTokens;
+				}
 			}
 		}
 	}
+
+	const contextLimitTokens = getEmpiricalContextWindowTokens(lastModel, observedCompactionTokens);
+	const contextPct =
+		contextLimitTokens > 0
+			? Math.round(((lastContextTokens * 100) / contextLimitTokens) * 10) / 10
+			: 0;
+	const effectiveLoadPct = Math.round((compactionCount * 100 + contextPct) * 10) / 10;
 
 	return {
 		exists: true,
@@ -728,6 +794,10 @@ export function inspectConversationTranscriptHealth(
 		stepIndex: maxStepIndex,
 		lastContextTokens,
 		peakContextTokens,
+		observedCompactionTokens,
+		contextLimitTokens,
+		contextPct,
+		effectiveLoadPct,
 		lastModel,
 		transcriptSizeBytes: sizeBytes,
 	};
@@ -735,15 +805,18 @@ export function inspectConversationTranscriptHealth(
 
 /**
  * Decides whether an existing local conversation should be reused or automatically rotated to a
- * fresh thread based on Antigravity's real telemetry signals (zero model-specific token constants):
+ * fresh thread based on Antigravity's real telemetry signals:
  * 1. `compactionCount >= maxCompactions` (default 2) -> repeated lossy compaction (summary of summary).
- * 2. `plannerTurns > maxTurns` (default 80, canonical `token_telemetry_cli.py` ROOT handover threshold).
+ * 2. Optional `preSecondCompactionPct` (e.g. 80%): when already compacted once (`compactionCount >= 1`)
+ *    and active window fill >= threshold, rotates cleanly before a 2nd lossy compaction triggers.
+ * 3. `plannerTurns > maxTurns` (default 80 for watchers, 3x=240 for lightweight Orchestrator).
  */
 export function evaluateConversationReuseDecision(
 	health: ConversationTranscriptHealth,
 	options?: {
 		maxTurns?: number;
 		maxCompactions?: number;
+		preSecondCompactionPct?: number;
 	}
 ): ConversationReuseDecision {
 	const maxTurns =
@@ -754,6 +827,11 @@ export function evaluateConversationReuseDecision(
 		typeof options?.maxCompactions === "number" && Number.isFinite(options.maxCompactions)
 			? Math.max(1, Math.round(options.maxCompactions))
 			: DEFAULT_WATCHER_MAX_COMPACTIONS_BEFORE_ROTATE;
+	const preSecondCompactionPct =
+		typeof options?.preSecondCompactionPct === "number" &&
+		Number.isFinite(options.preSecondCompactionPct)
+			? options.preSecondCompactionPct
+			: null;
 
 	if (!health.exists) {
 		return {
@@ -771,6 +849,20 @@ export function evaluateConversationReuseDecision(
 		};
 	}
 
+	if (
+		preSecondCompactionPct !== null &&
+		preSecondCompactionPct > 0 &&
+		health.compactionCount >= 1 &&
+		health.contextPct >= preSecondCompactionPct
+	) {
+		const limitK = Math.round(health.contextLimitTokens / 1000);
+		return {
+			shouldReuse: false,
+			reason: `${health.compactionCount} compaction + fenêtre active à ${health.contextPct}% (>= ${preSecondCompactionPct}% de ${limitK}k : 2e compaction imminente)`,
+			health,
+		};
+	}
+
 	if (maxTurns > 0 && health.plannerTurns > maxTurns) {
 		return {
 			shouldReuse: false,
@@ -779,9 +871,10 @@ export function evaluateConversationReuseDecision(
 		};
 	}
 
+	const limitK = Math.round(health.contextLimitTokens / 1000);
 	const ctxLabel =
 		health.lastContextTokens > 0
-			? `${Math.round(health.lastContextTokens / 1000)}k tok`
+			? `${Math.round(health.lastContextTokens / 1000)}k/${limitK}k (${health.contextPct}%)`
 			: "ctx N/A";
 	return {
 		shouldReuse: true,

@@ -33,6 +33,7 @@ import {
 	enqueueDreamInboxDocument,
 	finalizeOrchestratorInQueue,
 	isOrchestratorRecordExpectingWakeup,
+	OrchestratorConversationRecord,
 	readDreamInboxQueueSnapshot,
 	rollbackOrchestratorLaunch,
 } from "./dreamInboxQueue";
@@ -71,6 +72,9 @@ export interface DreamInboxWatcherSnapshot {
 	pendingQueueCount: number;
 	orchestratorActive: boolean;
 	orchestratorDispatchedCount: number;
+	orchestratorWakeCount: number;
+	orchestratorConversationId: string | null;
+	orchestratorLastRotatedReason: string | null;
 	recentProcessed: DreamInboxProcessedRecord[];
 }
 
@@ -83,6 +87,7 @@ export interface DreamInboxWatcherConfig {
 	folderId: string;
 	pollIntervalSec: number;
 	archiveDir: string;
+	reuseOrchestratorConversation?: boolean;
 }
 
 export interface DreamInboxOrchestratorLaunchInput {
@@ -90,12 +95,17 @@ export interface DreamInboxOrchestratorLaunchInput {
 	jobId: string;
 	archiveDir: string;
 	docs: DreamInboxQueueItem[];
+	previousConversation: OrchestratorConversationRecord | null;
+	reuseConversation: boolean;
 }
 
 export interface DreamInboxOrchestratorLaunchResult {
 	jobId: string;
 	conversationId: string | null;
 	backendMode: "hub" | "cli";
+	reusedConversation?: boolean;
+	wakeCount?: number;
+	rotatedReason?: string | null;
 }
 
 export interface DreamInboxWatcherCallbacks {
@@ -247,6 +257,9 @@ export class DreamInboxWatcher {
 		let pendingQueueCount = 0;
 		let orchestratorActive = false;
 		let orchestratorDispatchedCount = 0;
+		let orchestratorWakeCount = 0;
+		let orchestratorConversationId: string | null = null;
+		let orchestratorLastRotatedReason: string | null = null;
 
 		try {
 			const q = readDreamInboxQueueSnapshot(archiveDir);
@@ -254,6 +267,14 @@ export class DreamInboxWatcher {
 			if (q.activeOrchestrator && isOrchestratorRecordExpectingWakeup(q.activeOrchestrator)) {
 				orchestratorActive = true;
 				orchestratorDispatchedCount = q.activeOrchestrator.dispatchedCount || 0;
+				orchestratorConversationId = q.activeOrchestrator.conversationId || null;
+			}
+			if (q.lastOrchestratorConversation) {
+				orchestratorWakeCount = q.lastOrchestratorConversation.wakeCount || 1;
+				if (!orchestratorConversationId) {
+					orchestratorConversationId = q.lastOrchestratorConversation.conversationId || null;
+				}
+				orchestratorLastRotatedReason = q.lastOrchestratorConversation.rotatedReason || null;
 			}
 		} catch {
 			// non-fatal UI snapshot read
@@ -274,6 +295,9 @@ export class DreamInboxWatcher {
 			pendingQueueCount,
 			orchestratorActive,
 			orchestratorDispatchedCount,
+			orchestratorWakeCount,
+			orchestratorConversationId,
+			orchestratorLastRotatedReason,
 			recentProcessed: this.recentProcessed.map((r) => ({ ...r })),
 		};
 	}
@@ -550,11 +574,14 @@ export class DreamInboxWatcher {
 			})`;
 			this.emit();
 
+			const cfg = this.callbacks.getConfig();
 			const launched = await this.callbacks.launchDreamInboxOrchestrator({
 				orchestratorId,
 				jobId,
 				archiveDir,
 				docs: claim.claimedItems,
+				previousConversation: snapshot.lastOrchestratorConversation || null,
+				reuseConversation: cfg.reuseOrchestratorConversation !== false,
 			});
 
 			for (const doc of claim.claimedItems) {
@@ -574,8 +601,13 @@ export class DreamInboxWatcher {
 				claim.claimedItems.length === 1
 					? `« ${claim.claimedItems[0].fileName} »`
 					: `${claim.claimedItems.length} documents`;
+			const reuseNote = launched.reusedConversation
+				? `repris (#${launched.wakeCount || 2}, contexte & sous-agents conservés)`
+				: launched.rotatedReason
+					? `nouveau fil (rotation : ${launched.rotatedReason})`
+					: "démarré (Gemini 4 Neon XHigh)";
 			this.callbacks.onNotify?.(
-				`📥 Dream_Inbox : Orchestrateur démarré pour ${label} (Gemini 4 Neon XHigh).`,
+				`📥 Dream_Inbox : Orchestrateur ${reuseNote} pour ${label}.`,
 				7000
 			);
 			this.emit();
