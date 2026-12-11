@@ -148,6 +148,14 @@ import {
 	ScriptWatcherLaunchInput,
 	ScriptWatcherLaunchResult,
 } from "./scriptWatcherEngine";
+import {
+	clampNordPassIntervalMin,
+	DEFAULT_NORDPASS_KEEPALIVE_MIN,
+	MAX_NORDPASS_KEEPALIVE_MIN,
+	MIN_NORDPASS_KEEPALIVE_MIN,
+	NORDPASS_INACTIVITY_LOCK_MIN,
+	NordPassKeepAliveService,
+} from "./nordPassKeepAlive";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -174,6 +182,9 @@ export interface SlideFlowSettings {
 	scriptWatchersDefaultSafetyHours: number; // Default safety wake horizon in hours (default 24)
 	scriptWatchersReuseConversation: boolean; // Reuse the same local conversation on script wake-ups by default (true)
 	scriptWatchersMaxTurnsBeforeRotate: number; // Auto-rotate to fresh conversation when LLM turns exceed N (default 80, aligned with token_telemetry_cli.py)
+	nordPassKeepAliveEnabled: boolean; // Run invisible periodic NordPass CLI keep-alive while Obsidian is open (default true)
+	nordPassAutoInstall: boolean; // Automatically install official NordPass CLI (`np`) with SHA-256 verification if missing (default true)
+	nordPassKeepAliveIntervalMin: number; // Keep-alive cadence in minutes (1–14 min, default 10 min < 15 min NordPass auto-lock)
 	whisperModel: string;
 	whisperLanguage: string;
 }
@@ -223,6 +234,9 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	scriptWatchersDefaultSafetyHours: DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS,
 	scriptWatchersReuseConversation: true,
 	scriptWatchersMaxTurnsBeforeRotate: DEFAULT_WATCHER_MAX_TURNS_BEFORE_ROTATE,
+	nordPassKeepAliveEnabled: true,
+	nordPassAutoInstall: true,
+	nordPassKeepAliveIntervalMin: DEFAULT_NORDPASS_KEEPALIVE_MIN,
 	whisperModel: "medium",
 	whisperLanguage: "fr",
 };
@@ -265,6 +279,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private dreamInboxWatcher!: DreamInboxWatcher;
 	private obsidianSyncGate!: ObsidianSyncGate;
 	private scriptWatcherEngine!: ScriptWatcherEngine;
+	private nordPassKeepAlive!: NordPassKeepAliveService;
 	private activeDriveOAuth: ActiveOAuthSession | null = null;
 	private quotaTracker!: QuotaTracker;
 	private knownRunningJobIds: Set<string> = new Set();
@@ -427,6 +442,12 @@ export default class SlideFlowPlugin extends Plugin {
 			onNotify: (msg, ms) => new Notice(msg, ms ?? 6000),
 		});
 
+		this.nordPassKeepAlive = new NordPassKeepAliveService(() => ({
+			enabled: this.settings.nordPassKeepAliveEnabled !== false,
+			autoInstall: this.settings.nordPassAutoInstall !== false,
+			intervalMin: clampNordPassIntervalMin(this.settings.nordPassKeepAliveIntervalMin),
+		}));
+
 		this.quotaTracker = new QuotaTracker(() => this.settings.directCliCommand);
 		this.unsubJobsForQuotas = this.activeJobsTracker.subscribe((jobs) => {
 			const currentRunning = new Set<string>();
@@ -458,6 +479,7 @@ export default class SlideFlowPlugin extends Plugin {
 						this.agyServer.getConversationUrl(convId, projId, overrideInst),
 					getWatcherSnapshot: () => this.dreamInboxWatcher.getSnapshot(),
 					getScriptWatchersSnapshot: () => this.scriptWatcherEngine.getSnapshot(),
+					getNordPassSnapshot: () => this.nordPassKeepAlive.getSnapshot(),
 					getQuotaSnapshot: () => this.quotaTracker.getSnapshot(),
 					getJobs: () => this.activeJobsTracker.getCachedJobs(),
 					getFailedBatches: () => this.reviewStore.getFailedBatches(),
@@ -484,6 +506,11 @@ export default class SlideFlowPlugin extends Plugin {
 						this.scriptWatcherEngine.toggleWatcherEnabled(key),
 					onRemoveSingleScriptWatcher: (key) =>
 						this.scriptWatcherEngine.removeWatcher(key),
+					onStartNordPass: () => this.nordPassKeepAlive.start(),
+					onStopNordPass: () => this.nordPassKeepAlive.stop(),
+					onCheckNordPassNow: async () => {
+						await this.nordPassKeepAlive.checkNow();
+					},
 					onRefreshAll: async () => {
 						await this.agyServer.ensureConnected();
 						await this.reviewStore.loadFromDisk();
@@ -507,6 +534,8 @@ export default class SlideFlowPlugin extends Plugin {
 					subscribeWatcher: (fn) => this.dreamInboxWatcher.subscribe(() => fn()),
 					subscribeScriptWatchers: (fn) =>
 						this.scriptWatcherEngine.subscribe(() => fn()),
+					subscribeNordPass: (fn) =>
+						this.nordPassKeepAlive.subscribe(() => fn()),
 					subscribeJobs: (fn) => this.activeJobsTracker.subscribe(() => fn()),
 					subscribeQuotas: (fn) => this.quotaTracker.subscribe(() => fn()),
 				})
@@ -531,6 +560,9 @@ export default class SlideFlowPlugin extends Plugin {
 				this.scriptWatcherEngine.start();
 			} else {
 				void this.scriptWatcherEngine.refreshWatchersFromDisk();
+			}
+			if (this.settings.nordPassKeepAliveEnabled !== false) {
+				this.nordPassKeepAlive.start();
 			}
 			void this.quotaTracker.refresh();
 			void this.pdfSlideCache.reloadIndex().catch((err) => {
@@ -668,6 +700,29 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "check-nordpass-keepalive-now",
+			name: "Check NordPass CLI vault keep-alive now",
+			callback: () => {
+				void this.nordPassKeepAlive.checkNow();
+			},
+		});
+
+		this.addCommand({
+			id: "toggle-nordpass-keepalive",
+			name: "Start / Stop NordPass CLI silent keep-alive",
+			callback: () => {
+				const snap = this.nordPassKeepAlive.getSnapshot();
+				if (snap.running) {
+					this.nordPassKeepAlive.stop();
+					new Notice("SlideFlow : maintien silencieux NordPass arrêté.");
+				} else {
+					this.nordPassKeepAlive.start();
+					new Notice("SlideFlow : maintien silencieux NordPass démarré.");
+				}
+			},
+		});
+
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, abstractFile) => {
 				if (abstractFile instanceof TFile && abstractFile.extension.toLowerCase() === "pdf") {
@@ -692,6 +747,7 @@ export default class SlideFlowPlugin extends Plugin {
 		this.activeDriveOAuth = null;
 		this.dreamInboxWatcher?.dispose();
 		this.scriptWatcherEngine?.dispose();
+		this.nordPassKeepAlive?.dispose();
 		this.obsidianSyncGate?.dispose();
 		this.agyServer?.stop();
 		if (this.unsubJobsForQuotas) {
@@ -784,6 +840,10 @@ export default class SlideFlowPlugin extends Plugin {
 		} else {
 			this.scriptWatcherEngine.stop();
 		}
+	}
+
+	public onNordPassConfigChanged(): void {
+		this.nordPassKeepAlive?.onConfigChanged();
 	}
 
 	public isDreamInboxOAuthPending(): boolean {
@@ -7384,6 +7444,60 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 						);
 						await this.plugin.saveSettings();
 						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		containerEl.createEl("h3", { text: "NordPass CLI (Auto-Install & Silent Keep-Alive)" });
+
+		new Setting(containerEl)
+			.setName("Enable silent NordPass CLI vault keep-alive")
+			.setDesc(
+				`Invisibly resets NordPass CLI's ${NORDPASS_INACTIVITY_LOCK_MIN}-minute inactivity lock timer in the background (zero Windows console popup) whenever the vault is already unlocked. Strictly non-blocking: stays completely silent with zero errors or password prompts when locked or signed out.`
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.nordPassKeepAliveEnabled !== false)
+					.onChange(async (val) => {
+						this.plugin.settings.nordPassKeepAliveEnabled = val;
+						await this.plugin.saveSettings();
+						this.plugin.onNordPassConfigChanged();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Automatically install official NordPass CLI (np) if missing")
+			.setDesc(
+				"Downloads the official NordPass CLI binary from downloads.npass.app with strict SHA-256 verification and adds it to User PATH invisibly if `np` is not found on this machine."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.nordPassAutoInstall !== false)
+					.onChange(async (val) => {
+						this.plugin.settings.nordPassAutoInstall = val;
+						await this.plugin.saveSettings();
+						this.plugin.onNordPassConfigChanged();
+					})
+			);
+
+		const npInterval = clampNordPassIntervalMin(this.plugin.settings.nordPassKeepAliveIntervalMin);
+		const npIntervalSetting = new Setting(containerEl)
+			.setName("Keep-alive interval (minutes)")
+			.setDesc(
+				`Silent keep-alive cadence: every ${npInterval} min (default ${DEFAULT_NORDPASS_KEEPALIVE_MIN} min, strictly below NordPass CLI's ${NORDPASS_INACTIVITY_LOCK_MIN}-min auto-lock timeout).`
+			)
+			.addSlider((slider) =>
+				slider
+					.setLimits(MIN_NORDPASS_KEEPALIVE_MIN, MAX_NORDPASS_KEEPALIVE_MIN, 1)
+					.setValue(npInterval)
+					.setDynamicTooltip()
+					.onChange(async (val) => {
+						const clamped = clampNordPassIntervalMin(val);
+						this.plugin.settings.nordPassKeepAliveIntervalMin = clamped;
+						npIntervalSetting.setDesc(
+							`Silent keep-alive cadence: every ${clamped} min (default ${DEFAULT_NORDPASS_KEEPALIVE_MIN} min, strictly below NordPass CLI's ${NORDPASS_INACTIVITY_LOCK_MIN}-min auto-lock timeout).`
+						);
+						await this.plugin.saveSettings();
+						this.plugin.onNordPassConfigChanged();
 					})
 			);
 

@@ -26,6 +26,7 @@ import {
 	ScriptWatcherEngineSnapshot,
 	ScriptWatcherEntry,
 } from "./scriptWatcherEngine";
+import { NordPassKeepAliveSnapshot } from "./nordPassKeepAlive";
 
 export const SLIDEFLOW_AGY_VIEW_TYPE = "slideflow-agy-sidebar";
 
@@ -39,6 +40,7 @@ export interface AgySidebarCallbacks {
 	) => string | null;
 	getWatcherSnapshot: () => DreamInboxWatcherSnapshot;
 	getScriptWatchersSnapshot: () => ScriptWatcherEngineSnapshot;
+	getNordPassSnapshot: () => NordPassKeepAliveSnapshot;
 	getQuotaSnapshot: () => QuotaSnapshot;
 	getJobs: () => SlideFlowCliJob[];
 	getFailedBatches: () => CliSessionBatch[];
@@ -62,6 +64,9 @@ export interface AgySidebarCallbacks {
 	onRunSingleScriptWatcher: (key: string) => Promise<void>;
 	onToggleSingleScriptWatcher: (key: string) => Promise<void>;
 	onRemoveSingleScriptWatcher: (key: string) => Promise<void>;
+	onStartNordPass: () => void;
+	onStopNordPass: () => void;
+	onCheckNordPassNow: () => Promise<void>;
 	onRefreshAll: () => Promise<void>;
 	onRefreshQuotas: () => Promise<void>;
 	onRetryFailedBatch: (groupKey: string) => Promise<void>;
@@ -71,6 +76,7 @@ export interface AgySidebarCallbacks {
 	subscribeServer: (listener: () => void) => () => void;
 	subscribeWatcher: (listener: () => void) => () => void;
 	subscribeScriptWatchers: (listener: () => void) => () => void;
+	subscribeNordPass: (listener: () => void) => () => void;
 	subscribeJobs: (listener: () => void) => () => void;
 	subscribeQuotas: (listener: () => void) => () => void;
 }
@@ -126,6 +132,7 @@ export class AgySidebarView extends ItemView {
 	private unsubServer: (() => void) | null = null;
 	private unsubWatcher: (() => void) | null = null;
 	private unsubScriptWatchers: (() => void) | null = null;
+	private unsubNordPass: (() => void) | null = null;
 	private unsubJobs: (() => void) | null = null;
 	private unsubQuotas: (() => void) | null = null;
 	private pendingDiscardConfirmKey: string | null = null;
@@ -155,6 +162,7 @@ export class AgySidebarView extends ItemView {
 		this.unsubServer = this.callbacks.subscribeServer(() => this.render());
 		this.unsubWatcher = this.callbacks.subscribeWatcher(() => this.render());
 		this.unsubScriptWatchers = this.callbacks.subscribeScriptWatchers(() => this.render());
+		this.unsubNordPass = this.callbacks.subscribeNordPass(() => this.render());
 		this.unsubJobs = this.callbacks.subscribeJobs(() => this.render());
 		this.unsubQuotas = this.callbacks.subscribeQuotas(() => this.render());
 		this.render();
@@ -172,6 +180,10 @@ export class AgySidebarView extends ItemView {
 		if (this.unsubScriptWatchers) {
 			this.unsubScriptWatchers();
 			this.unsubScriptWatchers = null;
+		}
+		if (this.unsubNordPass) {
+			this.unsubNordPass();
+			this.unsubNordPass = null;
 		}
 		if (this.unsubJobs) {
 			this.unsubJobs();
@@ -200,6 +212,7 @@ export class AgySidebarView extends ItemView {
 		const serverSnap = this.callbacks.getServerSnapshot();
 		const watcherSnap = this.callbacks.getWatcherSnapshot();
 		const scriptWatchersSnap = this.callbacks.getScriptWatchersSnapshot();
+		const nordPassSnap = this.callbacks.getNordPassSnapshot();
 		const quotaSnap = this.callbacks.getQuotaSnapshot();
 		const jobs = this.callbacks.getJobs();
 		const failedBatches = this.callbacks.getFailedBatches();
@@ -223,6 +236,7 @@ export class AgySidebarView extends ItemView {
 		this.renderServerCard(container, serverSnap);
 		this.renderWatcherCard(container, watcherSnap);
 		this.renderScriptWatchersCard(container, scriptWatchersSnap);
+		this.renderNordPassCard(container, nordPassSnap);
 		this.renderQuotasCard(container, quotaSnap);
 
 		if (runningJobs.length > 0) {
@@ -800,6 +814,146 @@ export class AgySidebarView extends ItemView {
 		const hh = String(d.getHours()).padStart(2, "0");
 		const mm = String(d.getMinutes()).padStart(2, "0");
 		return `${day}/${mon} ${hh}:${mm}`;
+	}
+
+	private renderNordPassCard(
+		container: HTMLElement,
+		snap: NordPassKeepAliveSnapshot
+	): void {
+		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
+
+		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
+		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
+		const dotClass =
+			snap.state === "unlocked"
+				? "is-connected"
+				: snap.state === "installing" || snap.state === "checking"
+					? "is-processing"
+					: snap.state === "install_error"
+						? "is-error"
+						: "is-stopped";
+		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+
+		let titleText = "NordPass · Arrêté";
+		if (snap.state === "unlocked") titleText = "NordPass · Déverrouillé";
+		else if (snap.state === "locked") titleText = "NordPass · Verrouillé";
+		else if (snap.state === "session_expired") titleText = "NordPass · Session expirée";
+		else if (snap.state === "signed_out") titleText = "NordPass · Non connecté";
+		else if (snap.state === "installing") {
+			titleText =
+				snap.installProgressPct !== null
+					? `NordPass · Install (${snap.installProgressPct}%)`
+					: "NordPass · Installation…";
+		} else if (snap.state === "checking") titleText = "NordPass · Vérif…";
+		else if (snap.state === "not_installed") titleText = "NordPass · Non installé";
+		else if (snap.state === "install_error") titleText = "NordPass · Install en attente";
+
+		const titleSpan = statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
+		titleSpan.setAttr("title", snap.statusDetail);
+
+		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
+
+		const checkBtn = controls.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: "Vérifier NordPass CLI maintenant (silencieux)",
+				"aria-label": "Vérifier NordPass",
+			},
+		});
+		setIcon(checkBtn, "refresh-cw");
+		checkBtn.disabled = snap.state === "installing" || snap.state === "checking";
+		checkBtn.addEventListener("click", () => {
+			void this.callbacks.onCheckNordPassNow();
+		});
+
+		const copyCmd =
+			snap.state === "signed_out" || snap.state === "session_expired"
+				? "np signin; np unlock"
+				: "np unlock";
+		const copyBtn = controls.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: `Copier la commande « ${copyCmd} »`,
+				"aria-label": `Copier ${copyCmd}`,
+			},
+		});
+		setIcon(copyBtn, "terminal");
+		copyBtn.addEventListener("click", () => {
+			void navigator.clipboard.writeText(copyCmd).then(() => {
+				new Notice(`Commande copiée : ${copyCmd}`, 3000);
+			});
+		});
+
+		if (snap.running) {
+			const stopBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: {
+					title: "Arrêter le maintien silencieux NordPass",
+					"aria-label": "Arrêter NordPass",
+				},
+			});
+			setIcon(stopBtn, "square");
+			stopBtn.addEventListener("click", () => this.callbacks.onStopNordPass());
+		} else {
+			const startBtn = controls.createEl("button", {
+				cls: "sf-agy-icon-btn",
+				attr: {
+					title: "Démarrer le maintien silencieux NordPass",
+					"aria-label": "Démarrer NordPass",
+				},
+			});
+			setIcon(startBtn, "play");
+			startBtn.addEventListener("click", () => this.callbacks.onStartNordPass());
+		}
+
+		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
+		metaRow.createSpan({
+			cls: snap.state === "unlocked" ? "sf-agy-pill is-unlocked" : "sf-agy-pill",
+			text: snap.cliVersion ? `🔑 np v${snap.cliVersion}` : "🔑 np",
+		});
+		metaRow.createSpan({
+			cls: "sf-agy-pill",
+			text: formatIntervalShort(snap.intervalMin),
+			attr: {
+				title: `Keep-alive silencieux toutes les ${snap.intervalMin} min (< 15 min auto-lock NordPass)`,
+			},
+		});
+		if (snap.keepAliveCount > 0) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `${snap.keepAliveCount} keep-alive${snap.keepAliveCount > 1 ? "s" : ""}`,
+			});
+		}
+		if (snap.lastCheckAt) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `vu ${formatHHMM(snap.lastCheckAt)}`,
+			});
+		}
+
+		if (snap.installError) {
+			card.createDiv({
+				cls: "sf-agy-error-note",
+				text:
+					snap.installError.length > 160
+						? `${snap.installError.slice(0, 160)}…`
+						: snap.installError,
+			});
+		} else if (
+			snap.running &&
+			(snap.state === "locked" ||
+				snap.state === "session_expired" ||
+				snap.state === "signed_out")
+		) {
+			card.createDiv({
+				cls: "sf-agy-meta-muted",
+				text:
+					snap.state === "locked"
+						? "Veille silencieuse — déverrouillez une fois (`np unlock`) pour maintenir ouvert."
+						: "Veille silencieuse — connectez-vous (`np signin; np unlock`) si besoin.",
+			});
+		}
 	}
 
 	private renderQuotasCard(container: HTMLElement, snap: QuotaSnapshot): void {
