@@ -869,7 +869,7 @@ export class AgySidebarView extends ItemView {
 
 		const copyCmd =
 			snap.state === "signed_out" || snap.state === "session_expired"
-				? "np signin; np unlock"
+				? "np signin"
 				: "np unlock";
 		const copyBtn = controls.createEl("button", {
 			cls: "sf-agy-icon-btn",
@@ -951,7 +951,7 @@ export class AgySidebarView extends ItemView {
 				text:
 					snap.state === "locked"
 						? "Veille silencieuse — déverrouillez une fois (`np unlock`) pour maintenir ouvert."
-						: "Veille silencieuse — connectez-vous (`np signin; np unlock`) si besoin.",
+						: "Veille silencieuse — reconnectez-vous (`np signin`, déverrouille directement) si besoin.",
 			});
 		}
 	}

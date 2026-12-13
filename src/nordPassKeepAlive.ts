@@ -931,7 +931,7 @@ export class NordPassKeepAliveService {
 			const combinedErr = `${whoamiRes.stdout}\n${whoamiRes.stderr}`;
 			if (/NOT_AUTHENTICATED|not signed in/i.test(combinedErr)) {
 				this.state = "signed_out";
-				this.statusDetail = "Non connecté — exécutez `np signin` puis `np unlock` si besoin";
+				this.statusDetail = "Non connecté — exécutez `np signin` (déverrouille directement)";
 			} else {
 				// Strictly non-blocking: transient network/timeout or unreadable state -> stay silent
 				this.state = "locked";
@@ -945,14 +945,14 @@ export class NordPassKeepAliveService {
 
 		if (!parsed.authenticated) {
 			this.state = "signed_out";
-			this.statusDetail = "Non connecté — exécutez `np signin` puis `np unlock` si besoin";
+			this.statusDetail = "Non connecté — exécutez `np signin` (déverrouille directement)";
 			this.emit();
 			return this.getSnapshot();
 		}
 
 		if (!parsed.sessionValid) {
 			this.state = "session_expired";
-			this.statusDetail = "Session expirée — exécutez `np signin` puis `np unlock` si besoin";
+			this.statusDetail = "Session expirée (TTL 24h NordPass CLI) — exécutez `np signin` (déverrouille directement)";
 			this.emit();
 			return this.getSnapshot();
 		}
