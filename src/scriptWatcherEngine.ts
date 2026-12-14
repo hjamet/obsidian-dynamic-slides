@@ -1428,6 +1428,7 @@ export function buildScriptWatcherWakePrompt(params: {
 	cliScriptPath: string;
 	currentHost: string;
 	wokeAtIso: string;
+	triggeredSafetyWakeAt?: string | null;
 }): string {
 	const cleanVaultPath = (params.vaultPath || "").trim().replace(/[\\/]+$/, "");
 	if (!cleanVaultPath) {
@@ -1450,8 +1451,9 @@ export function buildScriptWatcherWakePrompt(params: {
 
 	let triggerBlock = "";
 	if (triggerReason === "safety_timeout") {
+		const expiredDeadline = params.triggeredSafetyWakeAt || watcher.safetyWakeAt || "non renseignée";
 		triggerBlock = [
-			`- Motif : **Garde-fou temporel de sécurité atteint** (échéance : ${watcher.safetyWakeAt || "non renseignée"}).`,
+			`- Motif : **Garde-fou temporel de sécurité atteint** (échéance atteinte : ${expiredDeadline}).`,
 			`- Le script de veille a renvoyé \`exit 0\` sans déclencher avant cette échéance. Il s'agit d'un **contrôle anti-silence planifié** : vérifie si le script est toujours pertinent et sain (sans bogue silencieux qui l'empêcherait de détecter un vrai événement). Si le script est **sain** et qu'il n'y a rien à faire, **ne modifie pas le script** (prolonge simplement l'horizon \`--safety-hours\` si nécessaire, ou utilise \`pause\` / \`remove\` si la veille n'a plus lieu d'être) ; ne corrige le script que si un véritable bogue ou faux positif est identifié.`,
 		].join("\n");
 	} else if (triggerReason === "manual") {
@@ -1961,8 +1963,30 @@ export class ScriptWatcherEngine {
 		await this.mutateStore((store) => {
 			const entry = store.watchers[norm];
 			if (!entry) return false;
-			entry.enabled = !entry.enabled;
-			entry.updatedAt = new Date().toISOString();
+			const nowMs = Date.now();
+			const wasEnabled = entry.enabled !== false;
+			entry.enabled = !wasEnabled;
+			if (entry.enabled && !wasEnabled) {
+				const cfg = this.callbacks.getConfig();
+				const defaultRollMins = Math.max(
+					60,
+					(cfg.defaultSafetyHours || DEFAULT_SCRIPT_WATCHER_SAFETY_HOURS) * 60
+				);
+				if (entry.safetyMaxSilenceMinutes && entry.safetyMaxSilenceMinutes > 0) {
+					const minNextMs = nowMs + entry.safetyMaxSilenceMinutes * 60_000;
+					const curMs = entry.safetyWakeAt ? Date.parse(entry.safetyWakeAt) : 0;
+					if (!curMs || Number.isNaN(curMs) || curMs < minNextMs) {
+						entry.safetyWakeAt = new Date(minNextMs).toISOString();
+					}
+				} else if (entry.safetyWakeAt) {
+					const curMs = Date.parse(entry.safetyWakeAt);
+					if (Number.isNaN(curMs) || curMs <= nowMs) {
+						entry.safetyMaxSilenceMinutes = defaultRollMins;
+						entry.safetyWakeAt = new Date(nowMs + defaultRollMins * 60_000).toISOString();
+					}
+				}
+			}
+			entry.updatedAt = new Date(nowMs).toISOString();
 			entry.updatedByHost = this.hostName;
 			return true;
 		});
@@ -2320,6 +2344,7 @@ export class ScriptWatcherEngine {
 				cliScriptPath: this.callbacks.getCliScriptPath(),
 				currentHost: this.hostName,
 				wokeAtIso: nowIso,
+				triggeredSafetyWakeAt: prevSafetyWakeAt,
 			});
 
 			this.registerOwnedRun(key, runId);

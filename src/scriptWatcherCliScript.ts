@@ -11,7 +11,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
-export const SCRIPT_WATCHER_CLI_VERSION = "2.30.0";
+export const SCRIPT_WATCHER_CLI_VERSION = "2.32.2";
 export const SCRIPT_WATCHER_CLI_FILENAME = "slideflow_watcher_cli.py";
 
 export const SCRIPT_WATCHER_CLI_SOURCE = `#!/usr/bin/env python3
@@ -68,6 +68,7 @@ LOCK_NAME = "slideflow_watchers.lock"
 WATCHERS_REL_PATH = Path("_agents") / "slideflow_watchers.json"
 VALID_RUNTIMES = ("python", "node", "powershell", "bash")
 DEFAULT_POLL_INTERVAL_MIN = 15
+DEFAULT_SAFETY_MINUTES = 1440
 MIN_INTERVAL_MIN = 1
 MAX_INTERVAL_MIN = 1440
 LOCK_TIMEOUT_SEC = 15.0
@@ -336,6 +337,32 @@ def parse_script_frontmatter(script_content: str, current_host: str | None = Non
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def parse_utc_iso(raw: Any) -> dt.datetime | None:
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def refresh_safety_on_resume(entry: dict[str, Any], now: dt.datetime) -> None:
+    """Refresh stale/expired safetyWakeAt when transitioning a paused watcher back to enabled=True."""
+    max_silence = entry.get("safetyMaxSilenceMinutes")
+    existing_dt = parse_utc_iso(entry.get("safetyWakeAt"))
+    if isinstance(max_silence, (int, float)) and max_silence > 0:
+        min_next = now + dt.timedelta(minutes=int(round(max_silence)))
+        if existing_dt is None or existing_dt < min_next:
+            entry["safetyWakeAt"] = min_next.isoformat().replace("+00:00", "Z")
+    elif entry.get("safetyWakeAt"):
+        if existing_dt is None or existing_dt <= now:
+            entry["safetyMaxSilenceMinutes"] = DEFAULT_SAFETY_MINUTES
+            entry["safetyWakeAt"] = (now + dt.timedelta(minutes=DEFAULT_SAFETY_MINUTES)).isoformat().replace("+00:00", "Z")
 
 
 def normalize_key(raw: str) -> str:
@@ -740,12 +767,15 @@ def cmd_upsert(args: argparse.Namespace, vault: Path) -> None:
                 entry["safetyWakeAt"] = (now + dt.timedelta(minutes=mins)).isoformat().replace("+00:00", "Z")
         elif prev is None:
             # Default 24h circadian safety horizon if omitted on initial creation
-            entry["safetyMaxSilenceMinutes"] = 1440
-            entry["safetyWakeAt"] = (now + dt.timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+            entry["safetyMaxSilenceMinutes"] = DEFAULT_SAFETY_MINUTES
+            entry["safetyWakeAt"] = (now + dt.timedelta(minutes=DEFAULT_SAFETY_MINUTES)).isoformat().replace("+00:00", "Z")
         elif entry.get("safetyMaxSilenceMinutes"):
             # Refresh rolling safety window whenever an agent updates its watcher
             mins = int(entry["safetyMaxSilenceMinutes"])
             entry["safetyWakeAt"] = (now + dt.timedelta(minutes=mins)).isoformat().replace("+00:00", "Z")
+        elif entry.get("enabled") and not prev.get("enabled", True):
+            # Resuming via upsert --enabled true when a one-shot safetyWakeAt expired while paused
+            refresh_safety_on_resume(entry, now)
 
         entry.setdefault("createdAt", now_iso)
         entry["updatedAt"] = now_iso
@@ -820,11 +850,16 @@ def cmd_set_enabled(args: argparse.Namespace, vault: Path, enabled: bool) -> Non
         key = find_existing_key(store["watchers"], args.target, args.target)
         if not key:
             raise KeyError(f"Watcher not found: {args.target}")
-        store["watchers"][key]["enabled"] = enabled
-        store["watchers"][key]["updatedAt"] = utc_now_iso()
-        store["watchers"][key]["updatedByHost"] = socket.gethostname()
+        entry = store["watchers"][key]
+        now = dt.datetime.now(dt.timezone.utc)
+        was_enabled = entry.get("enabled", True) is not False
+        entry["enabled"] = enabled
+        if enabled and not was_enabled:
+            refresh_safety_on_resume(entry, now)
+        entry["updatedAt"] = now.isoformat().replace("+00:00", "Z")
+        entry["updatedByHost"] = socket.gethostname()
         write_json_atomic(target, store)
-        return {"key": key, "enabled": enabled}
+        return {"key": key, "enabled": enabled, "safetyWakeAt": entry.get("safetyWakeAt")}
 
     print(json.dumps(run_with_lock(vault, _mutate), indent=2, ensure_ascii=False))
 
