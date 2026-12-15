@@ -156,6 +156,14 @@ import {
 	NORDPASS_INACTIVITY_LOCK_MIN,
 	NordPassKeepAliveService,
 } from "./nordPassKeepAlive";
+import {
+	DEFAULT_ORAL_DIFFS_REL_PATH,
+	ensureOralPositiveDiffsScript,
+	ORAL_DIFFS_STATE_REL_PATH,
+	OralDiffsSnapshot,
+	readOralDiffsSnapshot,
+	runOralDiffsCommand,
+} from "./oralPositiveDiffsScript";
 
 export interface SlideFlowSettings {
 	transitionDuration: number; // in seconds
@@ -185,6 +193,8 @@ export interface SlideFlowSettings {
 	nordPassKeepAliveEnabled: boolean; // Run invisible periodic NordPass CLI keep-alive while Obsidian is open (default true)
 	nordPassAutoInstall: boolean; // Automatically install official NordPass CLI (`np`) with SHA-256 verification if missing (default true)
 	nordPassKeepAliveIntervalMin: number; // Keep-alive cadence in minutes (1–14 min, default 10 min < 15 min NordPass auto-lock)
+	oralDiffsEnabled: boolean; // Accumulate positive-only Markdown diffs in a single file synced to Drive via Gemini Sync (default true)
+	oralDiffsFilePath: string; // Vault-relative path to the single positive-diffs file (default "_agents/Oral Positive Diffs.md")
 	whisperModel: string;
 	whisperLanguage: string;
 }
@@ -237,6 +247,8 @@ export const DEFAULT_SETTINGS: SlideFlowSettings = {
 	nordPassKeepAliveEnabled: true,
 	nordPassAutoInstall: true,
 	nordPassKeepAliveIntervalMin: DEFAULT_NORDPASS_KEEPALIVE_MIN,
+	oralDiffsEnabled: true,
+	oralDiffsFilePath: DEFAULT_ORAL_DIFFS_REL_PATH,
 	whisperModel: "medium",
 	whisperLanguage: "fr",
 };
@@ -412,6 +424,14 @@ export default class SlideFlowPlugin extends Plugin {
 		} catch (err) {
 			console.warn("[SlideFlow] Failed materializing slideflow_watcher_cli.py on load:", err);
 		}
+		try {
+			ensureOralPositiveDiffsScript(
+				this.getPluginDirAbsPath(),
+				this.reviewStore.getVaultBasePath()
+			);
+		} catch (err) {
+			console.warn("[SlideFlow] Failed materializing oral_positive_diffs.py on load:", err);
+		}
 
 		this.obsidianSyncGate = new ObsidianSyncGate(this.app);
 		this.scriptWatcherEngine = new ScriptWatcherEngine(this.app, this.obsidianSyncGate, {
@@ -480,6 +500,7 @@ export default class SlideFlowPlugin extends Plugin {
 					getWatcherSnapshot: () => this.dreamInboxWatcher.getSnapshot(),
 					getScriptWatchersSnapshot: () => this.scriptWatcherEngine.getSnapshot(),
 					getNordPassSnapshot: () => this.nordPassKeepAlive.getSnapshot(),
+					getOralDiffsSnapshot: () => this.getOralDiffsSnapshot(),
 					getQuotaSnapshot: () => this.quotaTracker.getSnapshot(),
 					getJobs: () => this.activeJobsTracker.getCachedJobs(),
 					getFailedBatches: () => this.reviewStore.getFailedBatches(),
@@ -511,6 +532,9 @@ export default class SlideFlowPlugin extends Plugin {
 					onCheckNordPassNow: async () => {
 						await this.nordPassKeepAlive.checkNow();
 					},
+					onOpenOralDiffsFile: () => this.openOralDiffsFile(),
+					onRebuildOralDiffs: () => this.rebuildOralDiffsFile(true),
+					onClearAllOralDiffs: () => this.clearAllOralDiffs(true),
 					onRefreshAll: async () => {
 						await this.agyServer.ensureConnected();
 						await this.reviewStore.loadFromDisk();
@@ -563,6 +587,11 @@ export default class SlideFlowPlugin extends Plugin {
 			}
 			if (this.settings.nordPassKeepAliveEnabled !== false) {
 				this.nordPassKeepAlive.start();
+			}
+			if (this.settings.oralDiffsEnabled !== false) {
+				void this.ensureOralDiffsFileReady().catch((err) => {
+					console.warn("[SlideFlow] Oral Positive Diffs ensure failed:", err);
+				});
 			}
 			void this.quotaTracker.refresh();
 			void this.pdfSlideCache.reloadIndex().catch((err) => {
@@ -723,6 +752,39 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "open-oral-positive-diffs",
+			name: "Oral Positive Diffs: Open single diffs file (Gemini Sync)",
+			callback: () => {
+				void this.openOralDiffsFile();
+			},
+		});
+
+		this.addCommand({
+			id: "rebuild-oral-positive-diffs",
+			name: "Oral Positive Diffs: Rebuild from current unread state",
+			callback: () => {
+				void this.rebuildOralDiffsFile(true);
+			},
+		});
+
+		this.addCommand({
+			id: "clear-oral-positive-diffs",
+			name: "Oral Positive Diffs: Mark all as read (clear file)",
+			callback: () => {
+				void this.clearAllOralDiffs(true);
+			},
+		});
+
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				const norm = file.path.replace(/\\/g, "/");
+				if (norm === ORAL_DIFFS_STATE_REL_PATH) {
+					this.refreshAgySidebarViews();
+				}
+			})
+		);
+
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, abstractFile) => {
 				if (abstractFile instanceof TFile && abstractFile.extension.toLowerCase() === "pdf") {
@@ -763,6 +825,84 @@ export default class SlideFlowPlugin extends Plugin {
 			if (leaf.view instanceof AgySidebarView) {
 				leaf.view.render();
 			}
+		}
+	}
+
+	public getOralDiffsSnapshot(): OralDiffsSnapshot {
+		return readOralDiffsSnapshot(
+			this.reviewStore.getVaultBasePath(),
+			this.settings.oralDiffsEnabled !== false,
+			this.settings.oralDiffsFilePath || DEFAULT_ORAL_DIFFS_REL_PATH
+		);
+	}
+
+	private async ensureOralDiffsFileReady(): Promise<void> {
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		if (!vaultBase) return;
+		const scriptPath = ensureOralPositiveDiffsScript(this.getPluginDirAbsPath(), vaultBase);
+		const res = await runOralDiffsCommand(scriptPath, vaultBase, ["ensure"]);
+		if (res.exitCode !== 0) {
+			throw new Error(res.stderr || res.stdout || `oral_positive_diffs.py exit ${res.exitCode}`);
+		}
+		this.refreshAgySidebarViews();
+	}
+
+	public async openOralDiffsFile(): Promise<void> {
+		const targetRel = (this.settings.oralDiffsFilePath || DEFAULT_ORAL_DIFFS_REL_PATH)
+			.replace(/\\/g, "/")
+			.replace(/^\/+/, "");
+		try {
+			await this.ensureOralDiffsFileReady();
+		} catch (err: any) {
+			new Notice(`SlideFlow Diffs Orales : ${err?.message || String(err)}`, 6000);
+			return;
+		}
+		const file = this.app.vault.getAbstractFileByPath(targetRel);
+		if (file instanceof TFile) {
+			const leaf = this.app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+		} else {
+			new Notice(`Fichier introuvable dans le coffre : ${targetRel}`, 5000);
+		}
+	}
+
+	public async rebuildOralDiffsFile(notify: boolean = false): Promise<void> {
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		if (!vaultBase) return;
+		try {
+			const scriptPath = ensureOralPositiveDiffsScript(this.getPluginDirAbsPath(), vaultBase);
+			const res = await runOralDiffsCommand(scriptPath, vaultBase, ["rebuild"]);
+			if (res.exitCode !== 0) {
+				throw new Error(res.stderr || res.stdout || `exit ${res.exitCode}`);
+			}
+			this.refreshAgySidebarViews();
+			if (notify) {
+				const snap = this.getOralDiffsSnapshot();
+				new Notice(
+					`Diffs Orales reconstruites : ${snap.noteCount} note(s), ${snap.sectionCount} section(s).`,
+					4000
+				);
+			}
+		} catch (err: any) {
+			new Notice(`SlideFlow Diffs Orales (rebuild) : ${err?.message || String(err)}`, 7000);
+		}
+	}
+
+	public async clearAllOralDiffs(notify: boolean = false): Promise<void> {
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		if (!vaultBase) return;
+		try {
+			const scriptPath = ensureOralPositiveDiffsScript(this.getPluginDirAbsPath(), vaultBase);
+			const res = await runOralDiffsCommand(scriptPath, vaultBase, ["mark-read", "--all"]);
+			if (res.exitCode !== 0) {
+				throw new Error(res.stderr || res.stdout || `exit ${res.exitCode}`);
+			}
+			this.refreshAgySidebarViews();
+			if (notify) {
+				new Notice("Diffs Orales : tout marqué comme lu.", 4000);
+			}
+		} catch (err: any) {
+			new Notice(`SlideFlow Diffs Orales (clear) : ${err?.message || String(err)}`, 7000);
 		}
 	}
 
@@ -7444,6 +7584,43 @@ export class SlideFlowSettingTab extends PluginSettingTab {
 						);
 						await this.plugin.saveSettings();
 						this.plugin.onScriptWatchersConfigChanged();
+					})
+			);
+
+		containerEl.createEl("h3", { text: "Oral Positive Diffs (Single Gemini Sync File)" });
+
+		new Setting(containerEl)
+			.setName("Enable Oral Positive Diffs accumulation")
+			.setDesc(
+				"Automatically accumulates strictly positive Markdown diffs (additions & rewrites, zero deletions) from autonomous and oral agent runs into one single file synced to Google Drive by Gemini Sync. Rewriting the same unread section updates it in place; clearing / marking read happens only via oral instructions or manual clear."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.oralDiffsEnabled !== false)
+					.onChange(async (val) => {
+						this.plugin.settings.oralDiffsEnabled = val;
+						await this.plugin.saveSettings();
+						this.plugin.refreshAgySidebarViews();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Single diffs file path (vault-relative)")
+			.setDesc(
+				`Vault-relative Markdown file synced to Drive by Gemini Sync (default: ${DEFAULT_ORAL_DIFFS_REL_PATH}). Keeping it under _agents/ prevents SlideFlow baseline loops while still syncing via Gemini Sync.`
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder(DEFAULT_ORAL_DIFFS_REL_PATH)
+					.setValue(this.plugin.settings.oralDiffsFilePath || DEFAULT_ORAL_DIFFS_REL_PATH)
+					.onChange(async (val) => {
+						const cleaned = val.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+						this.plugin.settings.oralDiffsFilePath =
+							cleaned && cleaned.toLowerCase().endsWith(".md")
+								? cleaned
+								: DEFAULT_ORAL_DIFFS_REL_PATH;
+						await this.plugin.saveSettings();
+						this.plugin.refreshAgySidebarViews();
 					})
 			);
 

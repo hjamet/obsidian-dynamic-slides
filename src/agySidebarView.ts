@@ -27,6 +27,7 @@ import {
 	ScriptWatcherEntry,
 } from "./scriptWatcherEngine";
 import { NordPassKeepAliveSnapshot } from "./nordPassKeepAlive";
+import { OralDiffsSnapshot } from "./oralPositiveDiffsScript";
 
 export const SLIDEFLOW_AGY_VIEW_TYPE = "slideflow-agy-sidebar";
 
@@ -41,6 +42,7 @@ export interface AgySidebarCallbacks {
 	getWatcherSnapshot: () => DreamInboxWatcherSnapshot;
 	getScriptWatchersSnapshot: () => ScriptWatcherEngineSnapshot;
 	getNordPassSnapshot: () => NordPassKeepAliveSnapshot;
+	getOralDiffsSnapshot: () => OralDiffsSnapshot;
 	getQuotaSnapshot: () => QuotaSnapshot;
 	getJobs: () => SlideFlowCliJob[];
 	getFailedBatches: () => CliSessionBatch[];
@@ -67,6 +69,9 @@ export interface AgySidebarCallbacks {
 	onStartNordPass: () => void;
 	onStopNordPass: () => void;
 	onCheckNordPassNow: () => Promise<void>;
+	onOpenOralDiffsFile: () => Promise<void>;
+	onRebuildOralDiffs: () => Promise<void>;
+	onClearAllOralDiffs: () => Promise<void>;
 	onRefreshAll: () => Promise<void>;
 	onRefreshQuotas: () => Promise<void>;
 	onRetryFailedBatch: (groupKey: string) => Promise<void>;
@@ -139,6 +144,8 @@ export class AgySidebarView extends ItemView {
 	private discardConfirmTimer: number | null = null;
 	private pendingDeleteWatcherKey: string | null = null;
 	private deleteWatcherTimer: number | null = null;
+	private pendingClearOralDiffsConfirm: boolean = false;
+	private clearOralDiffsTimer: number | null = null;
 	private busyRetryKeys: Set<string> = new Set();
 
 	constructor(leaf: WorkspaceLeaf, callbacks: AgySidebarCallbacks) {
@@ -201,6 +208,10 @@ export class AgySidebarView extends ItemView {
 			window.clearTimeout(this.deleteWatcherTimer);
 			this.deleteWatcherTimer = null;
 		}
+		if (this.clearOralDiffsTimer !== null) {
+			window.clearTimeout(this.clearOralDiffsTimer);
+			this.clearOralDiffsTimer = null;
+		}
 	}
 
 	public render(): void {
@@ -213,6 +224,7 @@ export class AgySidebarView extends ItemView {
 		const watcherSnap = this.callbacks.getWatcherSnapshot();
 		const scriptWatchersSnap = this.callbacks.getScriptWatchersSnapshot();
 		const nordPassSnap = this.callbacks.getNordPassSnapshot();
+		const oralDiffsSnap = this.callbacks.getOralDiffsSnapshot();
 		const quotaSnap = this.callbacks.getQuotaSnapshot();
 		const jobs = this.callbacks.getJobs();
 		const failedBatches = this.callbacks.getFailedBatches();
@@ -235,6 +247,7 @@ export class AgySidebarView extends ItemView {
 
 		this.renderServerCard(container, serverSnap);
 		this.renderWatcherCard(container, watcherSnap);
+		this.renderOralDiffsCard(container, oralDiffsSnap);
 		this.renderScriptWatchersCard(container, scriptWatchersSnap);
 		this.renderNordPassCard(container, nordPassSnap);
 		this.renderQuotasCard(container, quotaSnap);
@@ -252,6 +265,109 @@ export class AgySidebarView extends ItemView {
 		}
 
 		this.renderHistorySection(container, historyJobs, serverSnap, vaultPath);
+	}
+
+	private renderOralDiffsCard(container: HTMLElement, snap: OralDiffsSnapshot): void {
+		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
+
+		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
+		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
+		const dotClass = !snap.enabled
+			? "is-stopped"
+			: snap.noteCount > 0
+				? "is-connected"
+				: "is-stopped";
+		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+
+		const titleText = !snap.enabled
+			? "Diffs Orales · Désactivé"
+			: snap.noteCount > 0
+				? `Diffs Orales · ${snap.noteCount} note${snap.noteCount > 1 ? "s" : ""}`
+				: "Diffs Orales · À jour";
+		const titleSpan = statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
+		titleSpan.setAttr(
+			"title",
+			`Fichier unique Gemini Sync : ${snap.outputPath}\nAccumule uniquement les diffs positives ; marquage lu à l'oral.`
+		);
+
+		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
+
+		const openBtn = controls.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: `Ouvrir ${snap.outputPath}`,
+				"aria-label": "Ouvrir le fichier de diffs orales",
+			},
+		});
+		setIcon(openBtn, "file-text");
+		openBtn.addEventListener("click", () => {
+			void this.callbacks.onOpenOralDiffsFile();
+		});
+
+		const rebuildBtn = controls.createEl("button", {
+			cls: "sf-agy-icon-btn",
+			attr: {
+				title: "Reconstruire les diffs positives depuis les notes actuelles",
+				"aria-label": "Reconstruire",
+			},
+		});
+		setIcon(rebuildBtn, "refresh-cw");
+		rebuildBtn.addEventListener("click", () => {
+			void this.callbacks.onRebuildOralDiffs();
+		});
+
+		const isConfirmClear = this.pendingClearOralDiffsConfirm;
+		const clearBtn = controls.createEl("button", {
+			cls: `sf-agy-icon-btn${isConfirmClear ? " is-danger-confirm" : ""}`,
+			attr: {
+				title: isConfirmClear
+					? "Cliquer à nouveau pour marquer toutes les diffs orales comme lues"
+					: "Marquer toutes les diffs orales comme lues (vider)",
+				"aria-label": "Marquer tout lu",
+			},
+		});
+		setIcon(clearBtn, isConfirmClear ? "check" : "check-check");
+		clearBtn.disabled = snap.noteCount === 0;
+		clearBtn.addEventListener("click", () => {
+			if (!this.pendingClearOralDiffsConfirm) {
+				this.pendingClearOralDiffsConfirm = true;
+				if (this.clearOralDiffsTimer !== null) {
+					window.clearTimeout(this.clearOralDiffsTimer);
+				}
+				this.clearOralDiffsTimer = window.setTimeout(() => {
+					this.pendingClearOralDiffsConfirm = false;
+					this.clearOralDiffsTimer = null;
+					this.render();
+				}, 5000);
+				this.render();
+				return;
+			}
+			this.pendingClearOralDiffsConfirm = false;
+			if (this.clearOralDiffsTimer !== null) {
+				window.clearTimeout(this.clearOralDiffsTimer);
+				this.clearOralDiffsTimer = null;
+			}
+			void this.callbacks.onClearAllOralDiffs();
+		});
+
+		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
+		metaRow.createSpan({
+			cls: "sf-agy-pill is-inbox",
+			text: `${snap.sectionCount} section${snap.sectionCount > 1 ? "s" : ""}`,
+		});
+		if (snap.lastUpdatedAt) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `màj ${formatHHMM(snap.lastUpdatedAt)}`,
+			});
+		}
+		if (snap.lastClearedAt) {
+			metaRow.createSpan({
+				cls: "sf-agy-meta-muted",
+				text: `lu ${formatHHMM(snap.lastClearedAt)}`,
+			});
+		}
 	}
 
 	private renderWatcherCard(container: HTMLElement, snap: DreamInboxWatcherSnapshot): void {
