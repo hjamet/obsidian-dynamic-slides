@@ -39,6 +39,7 @@ export interface DriveInboxFile {
 	modifiedTime: string;
 	createdTime?: string;
 	size?: string;
+	version?: string;
 }
 
 export interface LoopbackOAuthResult {
@@ -661,7 +662,7 @@ export class DreamInboxDriveClient {
 		const folderId = await this.resolveFolderId(false);
 		const params = new URLSearchParams({
 			q: `'${folderId}' in parents and trashed = false and mimeType != '${GOOGLE_FOLDER_MIME}'`,
-			fields: "files(id,name,mimeType,modifiedTime,createdTime,size)",
+			fields: "files(id,name,mimeType,modifiedTime,createdTime,size,version)",
 			orderBy: "createdTime asc",
 			pageSize: "50",
 			supportsAllDrives: "true",
@@ -678,7 +679,7 @@ export class DreamInboxDriveClient {
 			const freshFolderId = await this.resolveFolderId(true);
 			const retryParams = new URLSearchParams({
 				q: `'${freshFolderId}' in parents and trashed = false and mimeType != '${GOOGLE_FOLDER_MIME}'`,
-				fields: "files(id,name,mimeType,modifiedTime,createdTime,size)",
+				fields: "files(id,name,mimeType,modifiedTime,createdTime,size,version)",
 				orderBy: "createdTime asc",
 				pageSize: "50",
 				supportsAllDrives: "true",

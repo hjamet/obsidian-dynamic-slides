@@ -1,12 +1,18 @@
 /**
  * dreamInboxWatcher.ts — Stateful, Obsidian-lifecycle Google Drive `Dream_Inbox` Watcher
- * implementing Architecture C (validated 2026-11-30):
+ * implementing Architecture C (validated 2026-11-30) + Two-Poll Content-Stability Gate (v2.33.1):
  *
- *   1. Zero debounce: poll Google Drive and for each file:
- *      a) Download / export UTF-8 text and write verified off-vault archive on disk.
- *      b) Move to Google Drive trash and verify `trashed === true` (+ sync local registry).
+ *   1. Content-stability gate before ingestion (anti-truncation & zero empty-file toast spam):
+ *      - While a Google Doc is still empty (0 bytes) during creation/streaming, wait silently
+ *        without raising error toasts or touching Drive.
+ *      - Require identical UTF-8 content SHA-256 + byte length + Drive `modifiedTime` + `version`
+ *        across >= 1 full configured poll interval (`pollIntervalSec`) before archiving & trashing,
+ *        eliminating mid-stream truncation even when Drive `modifiedTime` lags behind live Docs flushes.
+ *   2. Transactional ingestion once stable:
+ *      a) Write verified off-vault archive on disk.
+ *      b) Move to Google Drive trash and verify `trashed === true`.
  *      c) Enqueue as `pending` in `<archiveDir>/_dream_inbox_queue.json` (off-vault).
- *   2. Strictly on-demand Orchestrator (zero idle Orchestrator):
+ *   3. Strictly on-demand Orchestrator (zero idle Orchestrator):
  *      - Only when >= 1 `pending` document exists in the local queue (new arrival OR pending
  *        at startup/wake/post-shutdown):
  *      - If an Orchestrator is ALREADY alive (sentinel PID alive or Hub conversation running),
@@ -15,9 +21,10 @@
  *      - Otherwise, claim all currently `pending` documents atomically and launch ONE single
  *        root Orchestrator (`Gemini 4 Neon (XHigh)`) that delegates each project to its own
  *        `self` subagent without reformulating Henri's directives.
- *   3. 100% independent from manual SlideFlow reviews (`Ctrl+Enter`).
+ *   4. 100% independent from manual SlideFlow reviews (`Ctrl+Enter`).
  */
 
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -70,6 +77,7 @@ export interface DreamInboxWatcherSnapshot {
 	currentFileName: string | null;
 	processedCount: number;
 	pendingQueueCount: number;
+	stabilizingCount: number;
 	orchestratorActive: boolean;
 	orchestratorDispatchedCount: number;
 	orchestratorWakeCount: number;
@@ -125,6 +133,113 @@ export interface DreamInboxWatcherCallbacks {
 const MAX_RECENT_PROCESSED = 5;
 const MIN_POLL_INTERVAL_SEC = 10;
 const MAX_BACKOFF_MS = 120_000;
+const TIMER_JITTER_TOLERANCE_MS = 1_000;
+
+export interface FileStabilityProbe {
+	fileId: string;
+	fileName: string;
+	firstSeenAtMs: number;
+	lastChangedAtMs: number;
+	lastHash: string;
+	lastByteLen: number;
+	lastModifiedTime: string;
+	lastVersion: string;
+	emptyPolls: number;
+	warnedEmpty: boolean;
+}
+
+export interface FileStabilityDecision {
+	action: "wait_empty" | "wait_stabilizing" | "ready";
+	probe: FileStabilityProbe;
+	shouldWarnStaleEmpty: boolean;
+	staleEmptyThresholdMs: number;
+}
+
+/**
+ * Pure two-poll content-stability gate:
+ * - Never errors on newly-created empty Google Docs while the writer is still generating content.
+ * - Requires identical trimmed UTF-8 SHA-256, byte length, Drive `modifiedTime`, and Drive `version`
+ *   across at least one full configured polling interval (`pollIntervalSec`, minus 1s timer jitter)
+ *   before authorizing archival + Drive trash.
+ */
+export function evaluateDreamInboxFileStability(
+	prev: FileStabilityProbe | undefined,
+	file: DriveInboxFile,
+	trimmedContent: string,
+	nowMs: number,
+	pollIntervalSec: number
+): FileStabilityDecision {
+	const effectivePollMs = Math.max(MIN_POLL_INTERVAL_SEC, Number(pollIntervalSec) || 20) * 1000;
+	const quietWindowMs = Math.max(
+		MIN_POLL_INTERVAL_SEC * 1000 - TIMER_JITTER_TOLERANCE_MS,
+		effectivePollMs - TIMER_JITTER_TOLERANCE_MS
+	);
+	const staleEmptyThresholdMs = Math.max(300_000, effectivePollMs * 15);
+	const modTime = file.modifiedTime || "";
+	const version = file.version || "";
+
+	if (!trimmedContent) {
+		const firstSeenAtMs = prev ? prev.firstSeenAtMs : nowMs;
+		const alreadyWarned = Boolean(prev?.warnedEmpty);
+		const shouldWarnStaleEmpty = !alreadyWarned && nowMs - firstSeenAtMs >= staleEmptyThresholdMs;
+		return {
+			action: "wait_empty",
+			shouldWarnStaleEmpty,
+			staleEmptyThresholdMs,
+			probe: {
+				fileId: file.id,
+				fileName: file.name,
+				firstSeenAtMs,
+				lastChangedAtMs: nowMs,
+				lastHash: "",
+				lastByteLen: 0,
+				lastModifiedTime: modTime,
+				lastVersion: version,
+				emptyPolls: (prev?.emptyPolls || 0) + 1,
+				warnedEmpty: alreadyWarned || shouldWarnStaleEmpty,
+			},
+		};
+	}
+
+	const byteLen = Buffer.byteLength(trimmedContent, "utf8");
+	const contentHash = crypto.createHash("sha256").update(trimmedContent, "utf8").digest("hex");
+	const unchangedSincePrev =
+		Boolean(prev) &&
+		prev!.lastByteLen === byteLen &&
+		prev!.lastHash === contentHash &&
+		prev!.lastModifiedTime === modTime &&
+		prev!.lastVersion === version;
+
+	const lastChangedAtMs = unchangedSincePrev && prev ? prev.lastChangedAtMs : nowMs;
+	const probe: FileStabilityProbe = {
+		fileId: file.id,
+		fileName: file.name,
+		firstSeenAtMs: prev ? prev.firstSeenAtMs : nowMs,
+		lastChangedAtMs,
+		lastHash: contentHash,
+		lastByteLen: byteLen,
+		lastModifiedTime: modTime,
+		lastVersion: version,
+		emptyPolls: 0,
+		warnedEmpty: false,
+	};
+
+	if (unchangedSincePrev && nowMs - lastChangedAtMs >= quietWindowMs) {
+		return {
+			action: "ready",
+			probe,
+			shouldWarnStaleEmpty: false,
+			staleEmptyThresholdMs,
+		};
+	}
+
+	return {
+		action: "wait_stabilizing",
+		probe,
+		shouldWarnStaleEmpty: false,
+		staleEmptyThresholdMs,
+	};
+}
 
 export function getDefaultDreamInboxArchiveDir(): string {
 	if (process.platform === "win32") {
@@ -209,6 +324,7 @@ export class DreamInboxWatcher {
 	private pollInProgress: boolean = false;
 	private orchestratorEnsurePromise: Promise<void> | null = null;
 	private inFlightFileIds: Set<string> = new Set();
+	private pendingStability: Map<string, FileStabilityProbe> = new Map();
 	private consecutiveErrors: number = 0;
 	private disposed: boolean = false;
 	private onlineHandler: (() => void) | null = null;
@@ -293,6 +409,7 @@ export class DreamInboxWatcher {
 			currentFileName: this.currentFileName,
 			processedCount: this.processedCount,
 			pendingQueueCount,
+			stabilizingCount: this.pendingStability.size,
 			orchestratorActive,
 			orchestratorDispatchedCount,
 			orchestratorWakeCount,
@@ -410,6 +527,7 @@ export class DreamInboxWatcher {
 
 	public stop(): void {
 		this.clearTimer();
+		this.pendingStability.clear();
 		if (!this.driveClient.isConfigured()) {
 			this.status = "unconfigured";
 			this.statusDetail = "Connexion Google Drive requise";
@@ -424,6 +542,7 @@ export class DreamInboxWatcher {
 	public restart(): void {
 		if (this.disposed) return;
 		this.clearTimer();
+		this.pendingStability.clear();
 		this.driveClient.resetCache();
 		this.consecutiveErrors = 0;
 		this.lastError = null;
@@ -433,6 +552,7 @@ export class DreamInboxWatcher {
 	public dispose(): void {
 		this.disposed = true;
 		this.clearTimer();
+		this.pendingStability.clear();
 		if (this.onlineHandler && typeof window !== "undefined") {
 			window.removeEventListener("online", this.onlineHandler);
 			this.onlineHandler = null;
@@ -679,13 +799,20 @@ export class DreamInboxWatcher {
 			}
 
 			const archiveDir = resolveDreamInboxArchiveDir(cfg.archiveDir);
+			const pollIntervalSec = Math.max(MIN_POLL_INTERVAL_SEC, Number(cfg.pollIntervalSec) || 20);
+			const currentFileIds = new Set(files.map((f) => f.id));
+			for (const staleId of Array.from(this.pendingStability.keys())) {
+				if (!currentFileIds.has(staleId)) {
+					this.pendingStability.delete(staleId);
+				}
+			}
 			const newlyEnqueued: DreamInboxQueueItem[] = [];
 
-			// Step 1-3: Immediately ingest ALL detected files into local archive + Drive trash + local queue
+			// Step 1-3: Check content stability; ingest ONLY stabilized non-empty files
 			for (const file of files) {
 				if (this.disposed || this.status === "stopped") break;
 				if (this.inFlightFileIds.has(file.id)) continue;
-				const enqueued = await this.ingestSingleFileToQueue(file, archiveDir);
+				const enqueued = await this.ingestSingleFileToQueue(file, archiveDir, pollIntervalSec);
 				if (enqueued) {
 					newlyEnqueued.push(enqueued);
 				}
@@ -696,7 +823,7 @@ export class DreamInboxWatcher {
 				await this.ensureOrchestratorForPendingQueue(newlyEnqueued);
 			}
 
-			if (!this.disposed && (this.status === "processing" || files.length === 0)) {
+			if (!this.disposed && (this.status === "processing" || this.status === "active" || files.length === 0)) {
 				if (prevStatus === "paused") {
 					this.status = "paused";
 					this.statusDetail = "En pause";
@@ -705,7 +832,18 @@ export class DreamInboxWatcher {
 					this.statusDetail = "Arrêté";
 				} else {
 					this.status = "active";
-					this.statusDetail = files.length === 0 ? "Actif — dossier vide" : "Actif — veille Dream_Inbox";
+					const stabilizingCount = this.pendingStability.size;
+					if (stabilizingCount === 1) {
+						const onlyProbe = this.pendingStability.values().next().value as FileStabilityProbe;
+						this.statusDetail =
+							onlyProbe.lastByteLen === 0
+								? `Écriture en cours (vide) : ${onlyProbe.fileName}`
+								: `Stabilisation (${onlyProbe.lastByteLen} o) : ${onlyProbe.fileName}`;
+					} else if (stabilizingCount > 1) {
+						this.statusDetail = `Stabilisation (${stabilizingCount} docs en écriture…)`;
+					} else {
+						this.statusDetail = files.length === 0 ? "Actif — dossier vide" : "Actif — veille Dream_Inbox";
+					}
 				}
 			}
 			this.currentFileName = null;
@@ -748,31 +886,59 @@ export class DreamInboxWatcher {
 	}
 
 	/**
-	 * Executes the strict transactional ingestion sequence for one detected Drive document:
-	 *   1) Download & archive locally outside the vault (verified non-empty)
-	 *   2) Trash on Google Drive & verify `trashed === true` (+ sync local processed registry)
-	 *   3) Enqueue as `pending` in `_dream_inbox_queue.json` (zero debounce, zero agent collision)
+	 * Checks content stability first (two consecutive polls with identical UTF-8 SHA-256,
+	 * byte length, `modifiedTime`, and `version` across >= 1 configured poll interval), then
+	 * executes the strict transactional ingestion sequence for one stabilized Drive document:
+	 *   1) Archive locally outside the vault (verified non-empty)
+	 *   2) Trash on Google Drive & verify `trashed === true`
+	 *   3) Enqueue as `pending` in `_dream_inbox_queue.json`
 	 */
 	private async ingestSingleFileToQueue(
 		file: DriveInboxFile,
-		archiveDir: string
+		archiveDir: string,
+		pollIntervalSec: number
 	): Promise<DreamInboxQueueItem | null> {
 		this.inFlightFileIds.add(file.id);
-		this.status = "processing";
-		this.currentFileName = file.name;
-		this.statusDetail = `Téléchargement : ${file.name}`;
-		this.emit();
 
 		let archivedPath = "";
 		try {
-			// Step 1: Download content & persist local archive outside vault
+			// Step 0: Download current snapshot & evaluate two-poll stability before touching Drive
 			const content = await this.driveClient.downloadFileText(file);
+			const trimmed = content.trim();
+			const decision = evaluateDreamInboxFileStability(
+				this.pendingStability.get(file.id),
+				file,
+				trimmed,
+				Date.now(),
+				pollIntervalSec
+			);
+
+			if (decision.action !== "ready") {
+				this.pendingStability.set(file.id, decision.probe);
+				if (decision.shouldWarnStaleEmpty) {
+					const mins = Math.max(1, Math.round(decision.staleEmptyThresholdMs / 60_000));
+					this.callbacks.onNotify?.(
+						`⚠️ Dream_Inbox : « ${file.name} » reste vide depuis plus de ${mins} min (en attente de contenu).`,
+						8_000
+					);
+				}
+				return null;
+			}
+
+			// Document content & metadata are verified stable across >= 1 full poll interval
+			this.status = "processing";
+			this.currentFileName = file.name;
+			this.statusDetail = `Archivage : ${file.name}`;
+			this.emit();
+
+			// Step 1: Persist verified local archive outside vault
 			archivedPath = writeDreamInboxLocalArchive(archiveDir, file, content);
 
 			// Step 2: Trash on Google Drive & strictly verify BEFORE enqueuing
 			this.statusDetail = `Suppression Drive : ${file.name}`;
 			this.emit();
 			await this.driveClient.trashFile(file.id);
+			this.pendingStability.delete(file.id);
 
 			// Step 3: Enqueue in off-vault local queue
 			this.statusDetail = `Mise en file : ${file.name}`;

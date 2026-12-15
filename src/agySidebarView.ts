@@ -503,6 +503,15 @@ export class AgySidebarView extends ItemView {
 				attr: { title: convTooltipParts.join("\n") },
 			});
 		}
+		if (snap.stabilizingCount > 0) {
+			metaRow.createSpan({
+				cls: "sf-agy-pill",
+				text: `⏳ ${snap.stabilizingCount} en écriture`,
+				attr: {
+					title: "Document détecté dans Dream_Inbox : attente de stabilisation du contenu (2 sondages identiques) avant archivage.",
+				},
+			});
+		}
 		if (snap.pendingQueueCount > 0) {
 			metaRow.createSpan({
 				cls: "sf-agy-pill is-inbox",
