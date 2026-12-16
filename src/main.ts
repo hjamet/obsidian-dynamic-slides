@@ -1914,8 +1914,50 @@ export default class SlideFlowPlugin extends Plugin {
 		return false;
 	}
 
+	private reapplySessionValidatedVisuals(): void {
+		if (!this.diffEnabled || !this.activeDiffContext || !this.currentNode || !this.activeModal) {
+			return;
+		}
+		const contentEl = this.activeModal.getContentElement();
+		const focusedBlock = this.activeModal.getReadingFocusBlockElement();
+
+		const slideDiff = this.activeDiffContext.slideDiffs.get(this.currentNode.id);
+		if (
+			slideDiff?.hasChanges &&
+			slideDiff.sessionValidatedUnitIds &&
+			slideDiff.sessionValidatedUnitIds.size > 0
+		) {
+			const focusedIds = new Set<string>(
+				focusedBlock && contentEl
+					? this.extractDiffUnitIdsFromBlock(focusedBlock, contentEl)
+					: []
+			);
+			const readNotFocused = Array.from(slideDiff.sessionValidatedUnitIds).filter(
+				(uid) => !focusedIds.has(uid)
+			);
+			if (readNotFocused.length > 0) {
+				this.activeModal.markDiffUnitsVisualRead(readNotFocused);
+			}
+		}
+
+		const focusedInlineDelId = focusedBlock?.getAttribute("data-inline-del-id") || null;
+		for (const delId of this.sessionValidatedInlineDelIds) {
+			if (delId !== focusedInlineDelId) {
+				this.activeModal.markChildHeadingVisualRead("data-inline-del-id", delId);
+			}
+		}
+
+		const focusedChildNodeId = focusedBlock?.getAttribute("data-node-id") || null;
+		for (const childId of this.sessionValidatedSkippedChildIds) {
+			if (childId !== focusedChildNodeId) {
+				this.activeModal.markChildHeadingVisualRead("data-node-id", childId);
+			}
+		}
+	}
+
 	private applyCurrentSlideHighlights(): void {
 		if (!this.activeModal || !this.currentNode) return;
+		this.reapplySessionValidatedVisuals();
 		const slideComments = this.reviewStore.getForSlide(
 			this.activeSourcePath,
 			this.currentNode.title
@@ -3860,22 +3902,6 @@ export default class SlideFlowPlugin extends Plugin {
 				this.activeSourcePath,
 				this.buildSlideRenderDecoration(this.currentNode)
 			);
-			const refreshedInfo = this.activeDiffContext?.slideDiffs.get(this.currentNode.id);
-			if (refreshedInfo?.sessionValidatedUnitIds && refreshedInfo.sessionValidatedUnitIds.size > 0) {
-				const focusedBlock = this.activeModal.getReadingFocusBlockElement();
-				const contentEl = this.activeModal.getContentElement();
-				const focusedIds = new Set<string>(
-					focusedBlock && contentEl
-						? this.extractDiffUnitIdsFromBlock(focusedBlock, contentEl)
-						: []
-				);
-				const readNotFocused = Array.from(refreshedInfo.sessionValidatedUnitIds).filter(
-					(uid) => !focusedIds.has(uid)
-				);
-				if (readNotFocused.length > 0) {
-					this.activeModal.markDiffUnitsVisualRead(readNotFocused);
-				}
-			}
 			this.updateSlideCounter();
 			this.refreshAllActiveUI();
 		}
@@ -6340,6 +6366,9 @@ export default class SlideFlowPlugin extends Plugin {
 		if (normCommentPath === normalizeVaultPath(this.activeSourcePath)) {
 			const match = this.flatNodes.find((n) => n.title === comment.sectionHeading);
 			if (match) {
+				if (this.currentNode && match.id === this.currentNode.id) {
+					return;
+				}
 				await this.goToNode(match, 'jump', 'start');
 				return;
 			}
@@ -6354,7 +6383,7 @@ export default class SlideFlowPlugin extends Plugin {
 				await this.popDocumentStack();
 			}
 			const match = this.flatNodes.find((n) => n.title === comment.sectionHeading);
-			if (match) {
+			if (match && (!this.currentNode || match.id !== this.currentNode.id)) {
 				await this.goToNode(match, 'jump', 'start');
 			}
 			return;
@@ -6856,6 +6885,9 @@ export default class SlideFlowPlugin extends Plugin {
 	private async popDocumentStack() {
 		if (this.documentStack.length === 0) return;
 
+		if (this.currentNode) {
+			this.finalizeSessionValidatedNode(this.currentNode);
+		}
 		const parentFrame = this.documentStack.pop()!;
 		this.activeSourcePath = parentFrame.filePath;
 		await this.baselinesStore.reload().catch((err) => {
