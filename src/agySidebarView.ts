@@ -1,8 +1,11 @@
 /**
  * agySidebarView.ts — Dedicated Obsidian Sidebar View (`ItemView`) for SlideFlow AGY:
  *
- * - Persistent Obsidian-lifecycle AGY Remote Control server card (live status, project badge,
- *   one-click "Ouvrir AGY Web", restart / start / stop).
+ * - Compact Antigravity Hub status header with 3 discreet inline service indicators
+ *   (Dream_Inbox Watcher, Oral Positive Diffs, NordPass CLI) and a single all-in-one
+ *   refresh / restart control.
+ * - Prominent real-time AI Quotas card immediately visible above the fold.
+ * - Full Script Wake-Up Watchers (`Réveils`) list with per-watcher controls.
  * - Running `agy` jobs with live step progress (`stream-json`), direct "Ouvrir" button pointing
  *   to the single persistent Obsidian server (zero per-task ephemeral instances), and copyable CLI
  *   resume command.
@@ -33,7 +36,6 @@ export const SLIDEFLOW_AGY_VIEW_TYPE = "slideflow-agy-sidebar";
 
 export interface AgySidebarCallbacks {
 	getServerSnapshot: () => AgyServerSnapshot;
-	getServerHomeUrl: () => string | null;
 	getConversationUrl: (
 		conversationId: string | null | undefined,
 		projectId?: string | null,
@@ -51,12 +53,6 @@ export interface AgySidebarCallbacks {
 	onStartServer: () => void;
 	onStopServer: () => void;
 	onRestartServer: () => Promise<void>;
-	onStartWatcher: () => void;
-	onPauseWatcher: () => void;
-	onResumeWatcher: () => void;
-	onStopWatcher: () => void;
-	onRestartWatcher: () => void;
-	onPollWatcherNow: () => Promise<void>;
 	onOpenWatcherSettings: () => void;
 	onStartScriptWatchers: () => void;
 	onPauseScriptWatchers: () => void;
@@ -66,12 +62,8 @@ export interface AgySidebarCallbacks {
 	onRunSingleScriptWatcher: (key: string) => Promise<void>;
 	onToggleSingleScriptWatcher: (key: string) => Promise<void>;
 	onRemoveSingleScriptWatcher: (key: string) => Promise<void>;
-	onStartNordPass: () => void;
-	onStopNordPass: () => void;
-	onCheckNordPassNow: () => Promise<void>;
 	onOpenOralDiffsFile: () => Promise<void>;
-	onRebuildOralDiffs: () => Promise<void>;
-	onClearAllOralDiffs: () => Promise<void>;
+	onRefreshServices: () => Promise<void>;
 	onRefreshAll: () => Promise<void>;
 	onRefreshQuotas: () => Promise<void>;
 	onRetryFailedBatch: (groupKey: string) => Promise<void>;
@@ -144,8 +136,7 @@ export class AgySidebarView extends ItemView {
 	private discardConfirmTimer: number | null = null;
 	private pendingDeleteWatcherKey: string | null = null;
 	private deleteWatcherTimer: number | null = null;
-	private pendingClearOralDiffsConfirm: boolean = false;
-	private clearOralDiffsTimer: number | null = null;
+	private isRefreshingServices: boolean = false;
 	private busyRetryKeys: Set<string> = new Set();
 
 	constructor(leaf: WorkspaceLeaf, callbacks: AgySidebarCallbacks) {
@@ -208,10 +199,6 @@ export class AgySidebarView extends ItemView {
 			window.clearTimeout(this.deleteWatcherTimer);
 			this.deleteWatcherTimer = null;
 		}
-		if (this.clearOralDiffsTimer !== null) {
-			window.clearTimeout(this.clearOralDiffsTimer);
-			this.clearOralDiffsTimer = null;
-		}
 	}
 
 	public render(): void {
@@ -245,12 +232,9 @@ export class AgySidebarView extends ItemView {
 			(j) => j.status !== "running" && !(j.status === "error" && retryBatchIds.has(j.id))
 		);
 
-		this.renderServerCard(container, serverSnap);
-		this.renderWatcherCard(container, watcherSnap);
-		this.renderOralDiffsCard(container, oralDiffsSnap);
-		this.renderScriptWatchersCard(container, scriptWatchersSnap);
-		this.renderNordPassCard(container, nordPassSnap);
+		this.renderServerCard(container, serverSnap, watcherSnap, oralDiffsSnap, nordPassSnap);
 		this.renderQuotasCard(container, quotaSnap);
+		this.renderScriptWatchersCard(container, scriptWatchersSnap);
 
 		if (runningJobs.length > 0) {
 			this.renderRunningSection(container, runningJobs, serverSnap, vaultPath);
@@ -265,305 +249,6 @@ export class AgySidebarView extends ItemView {
 		}
 
 		this.renderHistorySection(container, historyJobs, serverSnap, vaultPath);
-	}
-
-	private renderOralDiffsCard(container: HTMLElement, snap: OralDiffsSnapshot): void {
-		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
-
-		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
-		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
-		const dotClass = !snap.enabled
-			? "is-stopped"
-			: snap.noteCount > 0
-				? "is-connected"
-				: "is-stopped";
-		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
-		dot.setAttr("aria-hidden", "true");
-
-		const titleText = !snap.enabled
-			? "Diffs Orales · Désactivé"
-			: snap.noteCount > 0
-				? `Diffs Orales · ${snap.noteCount} note${snap.noteCount > 1 ? "s" : ""}`
-				: "Diffs Orales · À jour";
-		const titleSpan = statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
-		titleSpan.setAttr(
-			"title",
-			`Fichier unique Gemini Sync : ${snap.outputPath}\nAccumule uniquement les diffs positives ; marquage lu à l'oral.`
-		);
-
-		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
-
-		const openBtn = controls.createEl("button", {
-			cls: "sf-agy-icon-btn",
-			attr: {
-				title: `Ouvrir ${snap.outputPath}`,
-				"aria-label": "Ouvrir le fichier de diffs orales",
-			},
-		});
-		setIcon(openBtn, "file-text");
-		openBtn.addEventListener("click", () => {
-			void this.callbacks.onOpenOralDiffsFile();
-		});
-
-		const rebuildBtn = controls.createEl("button", {
-			cls: "sf-agy-icon-btn",
-			attr: {
-				title: "Reconstruire les diffs positives depuis les notes actuelles",
-				"aria-label": "Reconstruire",
-			},
-		});
-		setIcon(rebuildBtn, "refresh-cw");
-		rebuildBtn.addEventListener("click", () => {
-			void this.callbacks.onRebuildOralDiffs();
-		});
-
-		const isConfirmClear = this.pendingClearOralDiffsConfirm;
-		const clearBtn = controls.createEl("button", {
-			cls: `sf-agy-icon-btn${isConfirmClear ? " is-danger-confirm" : ""}`,
-			attr: {
-				title: isConfirmClear
-					? "Cliquer à nouveau pour marquer toutes les diffs orales comme lues"
-					: "Marquer toutes les diffs orales comme lues (vider)",
-				"aria-label": "Marquer tout lu",
-			},
-		});
-		setIcon(clearBtn, isConfirmClear ? "check" : "check-check");
-		clearBtn.disabled = snap.noteCount === 0;
-		clearBtn.addEventListener("click", () => {
-			if (!this.pendingClearOralDiffsConfirm) {
-				this.pendingClearOralDiffsConfirm = true;
-				if (this.clearOralDiffsTimer !== null) {
-					window.clearTimeout(this.clearOralDiffsTimer);
-				}
-				this.clearOralDiffsTimer = window.setTimeout(() => {
-					this.pendingClearOralDiffsConfirm = false;
-					this.clearOralDiffsTimer = null;
-					this.render();
-				}, 5000);
-				this.render();
-				return;
-			}
-			this.pendingClearOralDiffsConfirm = false;
-			if (this.clearOralDiffsTimer !== null) {
-				window.clearTimeout(this.clearOralDiffsTimer);
-				this.clearOralDiffsTimer = null;
-			}
-			void this.callbacks.onClearAllOralDiffs();
-		});
-
-		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
-		metaRow.createSpan({
-			cls: "sf-agy-pill is-inbox",
-			text: `${snap.sectionCount} section${snap.sectionCount > 1 ? "s" : ""}`,
-		});
-		if (snap.lastUpdatedAt) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `màj ${formatHHMM(snap.lastUpdatedAt)}`,
-			});
-		}
-		if (snap.lastClearedAt) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `lu ${formatHHMM(snap.lastClearedAt)}`,
-			});
-		}
-	}
-
-	private renderWatcherCard(container: HTMLElement, snap: DreamInboxWatcherSnapshot): void {
-		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
-
-		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
-		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
-		const dotClass =
-			snap.status === "active"
-				? "is-connected"
-				: snap.status === "processing"
-					? "is-processing"
-					: snap.status === "paused"
-						? "is-starting"
-						: snap.status === "error"
-							? "is-error"
-							: "is-stopped";
-		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
-		dot.setAttr("aria-hidden", "true");
-
-		let titleText = "Watcher · Arrêté";
-		if (snap.status === "active") titleText = "Watcher · Actif";
-		else if (snap.status === "processing") titleText = "Watcher · Traitement…";
-		else if (snap.status === "paused") titleText = "Watcher · En pause";
-		else if (snap.status === "error") titleText = "Watcher · Erreur";
-		else if (snap.status === "unconfigured") titleText = "Watcher · Non configuré";
-
-		statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
-
-		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
-
-		if (snap.status === "unconfigured") {
-			const cfgBtn = controls.createEl("button", {
-				cls: "sf-agy-icon-btn",
-				attr: {
-					title: "Configurer Google Drive OAuth dans les réglages SlideFlow",
-					"aria-label": "Configurer",
-				},
-			});
-			setIcon(cfgBtn, "settings");
-			cfgBtn.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
-		} else {
-			if (snap.status === "active" || snap.status === "paused" || snap.status === "error") {
-				const pollBtn = controls.createEl("button", {
-					cls: "sf-agy-icon-btn",
-					attr: {
-						title: "Vérifier Dream_Inbox maintenant",
-						"aria-label": "Vérifier maintenant",
-					},
-				});
-				setIcon(pollBtn, "refresh-cw");
-				pollBtn.addEventListener("click", () => {
-					void this.callbacks.onPollWatcherNow();
-				});
-			}
-
-			if (snap.status === "active" || snap.status === "processing") {
-				const pauseBtn = controls.createEl("button", {
-					cls: "sf-agy-icon-btn",
-					attr: {
-						title: "Mettre le Watcher en pause",
-						"aria-label": "Pause",
-					},
-				});
-				setIcon(pauseBtn, "pause");
-				pauseBtn.addEventListener("click", () => this.callbacks.onPauseWatcher());
-			} else if (snap.status === "paused") {
-				const resumeBtn = controls.createEl("button", {
-					cls: "sf-agy-icon-btn",
-					attr: {
-						title: "Reprendre le Watcher",
-						"aria-label": "Reprendre",
-					},
-				});
-				setIcon(resumeBtn, "play");
-				resumeBtn.addEventListener("click", () => this.callbacks.onResumeWatcher());
-			} else {
-				const startBtn = controls.createEl("button", {
-					cls: "sf-agy-icon-btn",
-					attr: {
-						title: "Démarrer le Watcher Dream_Inbox",
-						"aria-label": "Démarrer",
-					},
-				});
-				setIcon(startBtn, "play");
-				startBtn.addEventListener("click", () => this.callbacks.onStartWatcher());
-			}
-
-			const restartBtn = controls.createEl("button", {
-				cls: "sf-agy-icon-btn",
-				attr: {
-					title: "Redémarrer le Watcher Dream_Inbox",
-					"aria-label": "Redémarrer",
-				},
-			});
-			setIcon(restartBtn, "rotate-cw");
-			restartBtn.addEventListener("click", () => this.callbacks.onRestartWatcher());
-
-			if (snap.status !== "stopped") {
-				const stopBtn = controls.createEl("button", {
-					cls: "sf-agy-icon-btn",
-					attr: {
-						title: "Arrêter le Watcher Dream_Inbox",
-						"aria-label": "Arrêter",
-					},
-				});
-				setIcon(stopBtn, "square");
-				stopBtn.addEventListener("click", () => this.callbacks.onStopWatcher());
-			}
-		}
-
-		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
-		metaRow.createSpan({ cls: "sf-agy-pill is-inbox", text: `📥 ${snap.folderName}` });
-		metaRow.createSpan({ cls: "sf-agy-pill", text: `${snap.pollIntervalSec}s` });
-		if (snap.orchestratorActive) {
-			metaRow.createSpan({
-				cls: "sf-agy-pill is-project",
-				text: `🤖 Orchestrateur${snap.orchestratorDispatchedCount > 0 ? ` · ${snap.orchestratorDispatchedCount}` : ""}`,
-			});
-		}
-		if (snap.orchestratorWakeCount > 0) {
-			const convTooltipParts: string[] = [];
-			if (snap.orchestratorConversationId) {
-				convTooltipParts.push(`Fil Orchestrateur : ${snap.orchestratorConversationId}`);
-			}
-			convTooltipParts.push(`Cycle(s) sur ce fil : #${snap.orchestratorWakeCount}`);
-			if (snap.orchestratorLastRotatedReason) {
-				convTooltipParts.push(`Dernière rotation : ${snap.orchestratorLastRotatedReason}`);
-			}
-			metaRow.createSpan({
-				cls: "sf-agy-pill",
-				text: `💬 #${snap.orchestratorWakeCount}`,
-				attr: { title: convTooltipParts.join("\n") },
-			});
-		}
-		if (snap.stabilizingCount > 0) {
-			metaRow.createSpan({
-				cls: "sf-agy-pill",
-				text: `⏳ ${snap.stabilizingCount} en écriture`,
-				attr: {
-					title: "Document détecté dans Dream_Inbox : attente de stabilisation du contenu (2 sondages identiques) avant archivage.",
-				},
-			});
-		}
-		if (snap.pendingQueueCount > 0) {
-			metaRow.createSpan({
-				cls: "sf-agy-pill is-inbox",
-				text: `${snap.pendingQueueCount} en file`,
-			});
-		}
-		if (snap.lastPollAt) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `vu ${formatHHMM(snap.lastPollAt)}`,
-			});
-		}
-		if (snap.processedCount > 0) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `${snap.processedCount} traité${snap.processedCount > 1 ? "s" : ""}`,
-			});
-		}
-
-		if (snap.currentFileName) {
-			card.createDiv({
-				cls: "sf-agy-live-step",
-				text: snap.statusDetail || `📥 ${snap.currentFileName}`,
-			});
-		} else if (snap.recentProcessed.length > 0 && !snap.lastError) {
-			const last = snap.recentProcessed[0];
-			const shortName =
-				last.fileName.length > 36 ? `${last.fileName.slice(0, 36)}…` : last.fileName;
-			card.createDiv({
-				cls: "sf-agy-meta-muted sf-agy-watcher-last",
-				text: `Dernier : ${shortName} (${formatHHMM(last.processedAt)})`,
-				attr: { title: `${last.fileName}\nArchive : ${last.archivedPath}` },
-			});
-		}
-
-		if (snap.lastError) {
-			card.createDiv({
-				cls: "sf-agy-error-note",
-				text: snap.lastError.length > 160 ? `${snap.lastError.slice(0, 160)}…` : snap.lastError,
-			});
-		}
-
-		if (snap.status === "unconfigured") {
-			const setupBtn = card.createEl("button", {
-				cls: "sf-agy-btn is-primary sf-agy-btn-full",
-				text: "Connecter Google Drive",
-			});
-			const icon = setupBtn.createSpan({ cls: "sf-agy-btn-icon" });
-			setupBtn.prepend(icon);
-			setIcon(icon, "hard-drive");
-			setupBtn.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
-		}
 	}
 
 	private renderScriptWatchersCard(
@@ -941,146 +626,6 @@ export class AgySidebarView extends ItemView {
 		return `${day}/${mon} ${hh}:${mm}`;
 	}
 
-	private renderNordPassCard(
-		container: HTMLElement,
-		snap: NordPassKeepAliveSnapshot
-	): void {
-		const card = container.createDiv({ cls: "sf-agy-card sf-agy-watcher-card" });
-
-		const topRow = card.createDiv({ cls: "sf-agy-server-top" });
-		const statusWrap = topRow.createDiv({ cls: "sf-agy-server-status" });
-		const dotClass =
-			snap.state === "unlocked"
-				? "is-connected"
-				: snap.state === "installing" || snap.state === "checking"
-					? "is-processing"
-					: snap.state === "install_error"
-						? "is-error"
-						: "is-stopped";
-		const dot = statusWrap.createSpan({ cls: `sf-agy-dot ${dotClass}` });
-		dot.setAttr("aria-hidden", "true");
-
-		let titleText = "NordPass · Arrêté";
-		if (snap.state === "unlocked") titleText = "NordPass · Déverrouillé";
-		else if (snap.state === "locked") titleText = "NordPass · Verrouillé";
-		else if (snap.state === "session_expired") titleText = "NordPass · Session expirée";
-		else if (snap.state === "signed_out") titleText = "NordPass · Non connecté";
-		else if (snap.state === "installing") {
-			titleText =
-				snap.installProgressPct !== null
-					? `NordPass · Install (${snap.installProgressPct}%)`
-					: "NordPass · Installation…";
-		} else if (snap.state === "checking") titleText = "NordPass · Vérif…";
-		else if (snap.state === "not_installed") titleText = "NordPass · Non installé";
-		else if (snap.state === "install_error") titleText = "NordPass · Install en attente";
-
-		const titleSpan = statusWrap.createSpan({ cls: "sf-agy-server-title", text: titleText });
-		titleSpan.setAttr("title", snap.statusDetail);
-
-		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
-
-		const checkBtn = controls.createEl("button", {
-			cls: "sf-agy-icon-btn",
-			attr: {
-				title: "Vérifier NordPass CLI maintenant (silencieux)",
-				"aria-label": "Vérifier NordPass",
-			},
-		});
-		setIcon(checkBtn, "refresh-cw");
-		checkBtn.disabled = snap.state === "installing" || snap.state === "checking";
-		checkBtn.addEventListener("click", () => {
-			void this.callbacks.onCheckNordPassNow();
-		});
-
-		const copyCmd =
-			snap.state === "signed_out" || snap.state === "session_expired"
-				? "np signin"
-				: "np unlock";
-		const copyBtn = controls.createEl("button", {
-			cls: "sf-agy-icon-btn",
-			attr: {
-				title: `Copier la commande « ${copyCmd} »`,
-				"aria-label": `Copier ${copyCmd}`,
-			},
-		});
-		setIcon(copyBtn, "terminal");
-		copyBtn.addEventListener("click", () => {
-			void navigator.clipboard.writeText(copyCmd).then(() => {
-				new Notice(`Commande copiée : ${copyCmd}`, 3000);
-			});
-		});
-
-		if (snap.running) {
-			const stopBtn = controls.createEl("button", {
-				cls: "sf-agy-icon-btn",
-				attr: {
-					title: "Arrêter le maintien silencieux NordPass",
-					"aria-label": "Arrêter NordPass",
-				},
-			});
-			setIcon(stopBtn, "square");
-			stopBtn.addEventListener("click", () => this.callbacks.onStopNordPass());
-		} else {
-			const startBtn = controls.createEl("button", {
-				cls: "sf-agy-icon-btn",
-				attr: {
-					title: "Démarrer le maintien silencieux NordPass",
-					"aria-label": "Démarrer NordPass",
-				},
-			});
-			setIcon(startBtn, "play");
-			startBtn.addEventListener("click", () => this.callbacks.onStartNordPass());
-		}
-
-		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
-		metaRow.createSpan({
-			cls: snap.state === "unlocked" ? "sf-agy-pill is-unlocked" : "sf-agy-pill",
-			text: snap.cliVersion ? `🔑 np v${snap.cliVersion}` : "🔑 np",
-		});
-		metaRow.createSpan({
-			cls: "sf-agy-pill",
-			text: formatIntervalShort(snap.intervalMin),
-			attr: {
-				title: `Keep-alive silencieux toutes les ${snap.intervalMin} min (< 15 min auto-lock NordPass)`,
-			},
-		});
-		if (snap.keepAliveCount > 0) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `${snap.keepAliveCount} keep-alive${snap.keepAliveCount > 1 ? "s" : ""}`,
-			});
-		}
-		if (snap.lastCheckAt) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: `vu ${formatHHMM(snap.lastCheckAt)}`,
-			});
-		}
-
-		if (snap.installError) {
-			card.createDiv({
-				cls: "sf-agy-error-note",
-				text:
-					snap.installError.length > 160
-						? `${snap.installError.slice(0, 160)}…`
-						: snap.installError,
-			});
-		} else if (
-			snap.running &&
-			(snap.state === "locked" ||
-				snap.state === "session_expired" ||
-				snap.state === "signed_out")
-		) {
-			card.createDiv({
-				cls: "sf-agy-meta-muted",
-				text:
-					snap.state === "locked"
-						? "Veille silencieuse — déverrouillez une fois (`np unlock`) pour maintenir ouvert."
-						: "Veille silencieuse — reconnectez-vous (`np signin`, déverrouille directement) si besoin.",
-			});
-		}
-	}
-
 	private renderQuotasCard(container: HTMLElement, snap: QuotaSnapshot): void {
 		const card = container.createDiv({ cls: "sf-agy-card sf-agy-quota-card" });
 
@@ -1177,7 +722,13 @@ export class AgySidebarView extends ItemView {
 		}
 	}
 
-	private renderServerCard(container: HTMLElement, snap: AgyServerSnapshot): void {
+	private renderServerCard(
+		container: HTMLElement,
+		snap: AgyServerSnapshot,
+		watcherSnap: DreamInboxWatcherSnapshot,
+		oralDiffsSnap: OralDiffsSnapshot,
+		nordPassSnap: NordPassKeepAliveSnapshot
+	): void {
 		const card = container.createDiv({ cls: "sf-agy-card sf-agy-server-card" });
 		const isHubMode = snap.backendMode === "hub";
 
@@ -1196,6 +747,13 @@ export class AgySidebarView extends ItemView {
 		} else if (snap.status === "error") {
 			statusText = "Erreur serveur AGY";
 		}
+		const hubTooltipParts = [
+			statusText,
+			snap.hostname ? `Machine : ${snap.hostname}` : "",
+			snap.projectName ? `Projet : ${snap.projectName}` : "",
+			snap.pid ? (isHubMode ? `Hub · PID ${snap.pid}` : `PID ${snap.pid}`) : "",
+		].filter(Boolean);
+		statusWrap.setAttr("title", hubTooltipParts.join("\n"));
 		statusWrap.createSpan({ cls: "sf-agy-server-title", text: statusText });
 
 		const controls = topRow.createDiv({ cls: "sf-agy-icon-group" });
@@ -1248,53 +806,264 @@ export class AgySidebarView extends ItemView {
 			});
 		}
 
-		const metaRow = card.createDiv({ cls: "sf-agy-meta-row" });
-		metaRow.createSpan({ cls: "sf-agy-pill", text: snap.hostname });
-		if (snap.projectName) {
-			metaRow.createSpan({ cls: "sf-agy-pill is-project", text: `Projet : ${snap.projectName}` });
+		// Compact discreet inline status strip: Watcher · Diffs · NordPass + single all-in-one refresh/restart button
+		const servicesRow = card.createDiv({ cls: "sf-agy-services-row" });
+		const chipsWrap = servicesRow.createDiv({ cls: "sf-agy-services-chips" });
+
+		this.renderCompactWatcherIndicator(chipsWrap, watcherSnap);
+		this.renderCompactOralDiffsIndicator(chipsWrap, oralDiffsSnap);
+		this.renderCompactNordPassIndicator(chipsWrap, nordPassSnap);
+
+		const servicesRefreshBtn = servicesRow.createEl("button", {
+			cls: `sf-agy-icon-btn sf-agy-services-refresh-btn${this.isRefreshingServices ? " is-spinning" : ""}`,
+			attr: {
+				title: "Actualiser / relancer Watcher, Diffs Orales et NordPass",
+				"aria-label": "Actualiser / relancer Watcher, Diffs Orales et NordPass",
+			},
+		});
+		setIcon(servicesRefreshBtn, "refresh-cw");
+		servicesRefreshBtn.disabled = this.isRefreshingServices;
+		servicesRefreshBtn.addEventListener("click", () => {
+			if (this.isRefreshingServices) return;
+			this.isRefreshingServices = true;
+			this.render();
+			void this.callbacks
+				.onRefreshServices()
+				.finally(() => {
+					this.isRefreshingServices = false;
+					this.render();
+				});
+		});
+
+		// Surface active service errors compactly (Fail-Fast: never hide real errors, zero space when healthy)
+		const errorLines: string[] = [];
+		if (snap.lastError) errorLines.push(snap.lastError);
+		if (watcherSnap.lastError) {
+			const err =
+				watcherSnap.lastError.length > 140
+					? `${watcherSnap.lastError.slice(0, 140)}…`
+					: watcherSnap.lastError;
+			errorLines.push(`Watcher : ${err}`);
 		}
-		if (snap.pid) {
-			metaRow.createSpan({
-				cls: "sf-agy-meta-muted",
-				text: isHubMode ? `Hub · PID ${snap.pid}` : `PID ${snap.pid}`,
+		if (nordPassSnap.installError) {
+			const err =
+				nordPassSnap.installError.length > 140
+					? `${nordPassSnap.installError.slice(0, 140)}…`
+					: nordPassSnap.installError;
+			errorLines.push(`NordPass : ${err}`);
+		}
+		if (errorLines.length > 0) {
+			card.createDiv({
+				cls: "sf-agy-error-note",
+				text: errorLines.join("\n"),
 			});
 		}
+	}
 
+	private renderCompactWatcherIndicator(
+		container: HTMLElement,
+		snap: DreamInboxWatcherSnapshot
+	): void {
+		const isBusy =
+			snap.status === "processing" ||
+			snap.stabilizingCount > 0 ||
+			snap.orchestratorActive;
+		const dotClass = isBusy
+			? "is-processing"
+			: snap.status === "active"
+				? "is-connected"
+				: snap.status === "paused"
+					? "is-starting"
+					: snap.status === "error"
+						? "is-error"
+						: "is-stopped";
+
+		let stateLabel = "Arrêté";
+		if (snap.status === "active") stateLabel = "Actif";
+		else if (snap.status === "processing") stateLabel = "Traitement…";
+		else if (snap.status === "paused") stateLabel = "En pause";
+		else if (snap.status === "error") stateLabel = "Erreur";
+		else if (snap.status === "unconfigured") stateLabel = "Non configuré";
+
+		const tipParts: string[] = [
+			`Watcher Dream_Inbox · ${stateLabel}`,
+			`Dossier : ${snap.folderName} (${snap.pollIntervalSec}s)`,
+		];
+		if (snap.orchestratorActive) {
+			tipParts.push(
+				`Orchestrateur actif${snap.orchestratorDispatchedCount > 0 ? ` (${snap.orchestratorDispatchedCount} dispatché(s))` : ""}`
+			);
+		}
+		if (snap.orchestratorWakeCount > 0) {
+			tipParts.push(`Cycle Orchestrateur : #${snap.orchestratorWakeCount}`);
+		}
+		if (snap.stabilizingCount > 0) {
+			tipParts.push(`En écriture : ${snap.stabilizingCount} fichier(s) (porte 2 sondages)`);
+		}
+		if (snap.pendingQueueCount > 0) {
+			tipParts.push(`En file : ${snap.pendingQueueCount}`);
+		}
+		if (snap.lastPollAt) {
+			tipParts.push(`Dernier sondage : ${formatHHMM(snap.lastPollAt)}`);
+		}
+		if (snap.recentProcessed.length > 0 && !snap.lastError) {
+			const last = snap.recentProcessed[0];
+			tipParts.push(`Dernier traité : ${last.fileName} (${formatHHMM(last.processedAt)})`);
+		}
 		if (snap.lastError) {
-			card.createDiv({ cls: "sf-agy-error-note", text: snap.lastError });
+			tipParts.push(`Erreur : ${snap.lastError}`);
+		}
+		if (snap.status === "unconfigured") {
+			tipParts.push("Clic : configurer Google Drive dans les réglages SlideFlow");
 		}
 
-		const homeUrl = this.callbacks.getServerHomeUrl();
-		const openBtn = card.createEl("button", {
-			cls: "sf-agy-btn is-primary sf-agy-btn-full",
-			text: "Ouvrir AGY Web",
+		const chip =
+			snap.status === "unconfigured"
+				? container.createEl("button", {
+						cls: "sf-agy-service-chip",
+						attr: {
+							title: tipParts.join("\n"),
+							"aria-label": `Watcher Dream_Inbox : ${stateLabel}`,
+						},
+					})
+				: container.createSpan({
+						cls: "sf-agy-service-chip",
+						attr: {
+							title: tipParts.join("\n"),
+							"aria-label": `Watcher Dream_Inbox : ${stateLabel}`,
+						},
+					});
+		const dot = chip.createSpan({ cls: `sf-agy-dot-mini ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+		chip.createSpan({ text: "Watcher" });
+
+		if (snap.status === "unconfigured") {
+			chip.addEventListener("click", () => this.callbacks.onOpenWatcherSettings());
+		}
+	}
+
+	private renderCompactOralDiffsIndicator(
+		container: HTMLElement,
+		snap: OralDiffsSnapshot
+	): void {
+		const dotClass = snap.enabled ? "is-connected" : "is-stopped";
+		const stateLabel = snap.enabled ? "Actif" : "Désactivé";
+
+		const tipParts: string[] = [
+			`Diffs Orales · ${stateLabel}`,
+			`Fichier : ${snap.outputPath}`,
+		];
+		if (snap.lastUpdatedAt) {
+			tipParts.push(`Dernière màj : ${formatHHMM(snap.lastUpdatedAt)}`);
+		}
+		if (snap.lastClearedAt) {
+			tipParts.push(`Dernier marquage lu : ${formatHHMM(snap.lastClearedAt)}`);
+		}
+		tipParts.push("Clic : ouvrir le fichier (lecture seule ; marquage lu uniquement à l'oral)");
+
+		const chip = container.createEl("button", {
+			cls: "sf-agy-service-chip",
+			attr: {
+				title: tipParts.join("\n"),
+				"aria-label": `Diffs Orales : ${stateLabel}`,
+			},
 		});
-		const btnIcon = openBtn.createSpan({ cls: "sf-agy-btn-icon" });
-		openBtn.prepend(btnIcon);
-		setIcon(btnIcon, "globe");
+		const dot = chip.createSpan({ cls: `sf-agy-dot-mini ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+		chip.createSpan({ text: "Diffs" });
+		chip.addEventListener("click", () => {
+			void this.callbacks.onOpenOralDiffsFile();
+		});
+	}
 
-		const webRemoteReady =
-			snap.status === "connected" && Boolean(homeUrl) && (!isHubMode || snap.remoteControlEnabled);
+	private renderCompactNordPassIndicator(
+		container: HTMLElement,
+		snap: NordPassKeepAliveSnapshot
+	): void {
+		const dotClass =
+			snap.state === "unlocked"
+				? "is-connected"
+				: snap.state === "installing" || snap.state === "checking"
+					? "is-processing"
+					: snap.state === "install_error"
+						? "is-error"
+						: snap.running &&
+							  (snap.state === "locked" ||
+									snap.state === "session_expired" ||
+									snap.state === "signed_out")
+							? "is-starting"
+							: "is-stopped";
 
-		if (!webRemoteReady) {
-			openBtn.disabled = true;
-			if (isHubMode && snap.status === "connected" && !snap.remoteControlEnabled) {
-				openBtn.setAttr(
-					"title",
-					"Activez Remote Control dans les paramètres d'Antigravity pour ouvrir dans le navigateur (les conversations locales fonctionnent déjà)."
-				);
-			} else if (snap.status === "starting") {
-				openBtn.setAttr("title", snap.statusDetail || "Connexion du serveur AGY en cours…");
-			} else if (snap.status === "error") {
-				openBtn.setAttr("title", "Serveur AGY en erreur — cliquez sur Actualiser ou Redémarrer.");
-			} else if (snap.status === "stopped") {
-				openBtn.setAttr("title", "Démarrez Antigravity ou le serveur AGY pour ouvrir l'interface web.");
-			} else {
-				openBtn.setAttr("title", "En attente de l'identifiant d'instance du serveur…");
-			}
-		} else if (homeUrl) {
-			openBtn.setAttr("title", homeUrl);
-			openBtn.addEventListener("click", () => openExternalUrl(homeUrl));
+		let stateLabel = "Arrêté";
+		if (snap.state === "unlocked") stateLabel = "Déverrouillé";
+		else if (snap.state === "locked") stateLabel = "Verrouillé";
+		else if (snap.state === "session_expired") stateLabel = "Session expirée";
+		else if (snap.state === "signed_out") stateLabel = "Non connecté";
+		else if (snap.state === "installing") {
+			stateLabel =
+				snap.installProgressPct !== null
+					? `Installation (${snap.installProgressPct}%)`
+					: "Installation…";
+		} else if (snap.state === "checking") stateLabel = "Vérification…";
+		else if (snap.state === "not_installed") stateLabel = "Non installé";
+		else if (snap.state === "install_error") stateLabel = "Install en attente";
+
+		const needsManualCmd =
+			snap.state === "locked" ||
+			snap.state === "session_expired" ||
+			snap.state === "signed_out";
+		const copyCmd =
+			snap.state === "signed_out" || snap.state === "session_expired"
+				? "np signin"
+				: "np unlock";
+
+		const tipParts: string[] = [`NordPass · ${stateLabel}`];
+		if (snap.cliVersion) {
+			tipParts.push(`CLI : np v${snap.cliVersion} (keep-alive ${formatIntervalShort(snap.intervalMin)})`);
+		}
+		if (snap.keepAliveCount > 0) {
+			tipParts.push(`Keep-alives : ${snap.keepAliveCount}`);
+		}
+		if (snap.lastCheckAt) {
+			tipParts.push(`Dernière vérif : ${formatHHMM(snap.lastCheckAt)}`);
+		}
+		if (snap.installError) {
+			tipParts.push(`Erreur : ${snap.installError}`);
+		}
+		if (needsManualCmd) {
+			tipParts.push(`Clic : copier « ${copyCmd} »`);
+		}
+
+		const label =
+			snap.state === "installing" && snap.installProgressPct !== null
+				? `NordPass ${snap.installProgressPct}%`
+				: "NordPass";
+
+		const chip = needsManualCmd
+			? container.createEl("button", {
+					cls: "sf-agy-service-chip",
+					attr: {
+						title: tipParts.join("\n"),
+						"aria-label": `NordPass : ${stateLabel} (copier ${copyCmd})`,
+					},
+				})
+			: container.createSpan({
+					cls: "sf-agy-service-chip",
+					attr: {
+						title: tipParts.join("\n"),
+						"aria-label": `NordPass : ${stateLabel}`,
+					},
+				});
+		const dot = chip.createSpan({ cls: `sf-agy-dot-mini ${dotClass}` });
+		dot.setAttr("aria-hidden", "true");
+		chip.createSpan({ text: label });
+
+		if (needsManualCmd) {
+			chip.addEventListener("click", () => {
+				void navigator.clipboard.writeText(copyCmd).then(() => {
+					new Notice(`Commande copiée : ${copyCmd}`, 3000);
+				});
+			});
 		}
 	}
 

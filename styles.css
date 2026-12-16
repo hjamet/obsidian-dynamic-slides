@@ -3985,10 +3985,10 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
    ========================================================================== */
 
 .slideflow-agy-sidebar {
-	padding: 12px 10px 20px 10px;
+	padding: 10px 10px 18px 10px;
 	display: flex;
 	flex-direction: column;
-	gap: 14px;
+	gap: 10px;
 	font-size: 0.86rem;
 }
 
@@ -4004,6 +4004,97 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 
 .sf-agy-server-card {
 	background: var(--background-primary-alt, var(--background-secondary));
+	gap: 7px;
+}
+
+.sf-agy-services-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px;
+	padding-top: 6px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.sf-agy-services-chips {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 4px;
+	min-width: 0;
+}
+
+.sf-agy-service-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 6px;
+	border-radius: 999px;
+	font-size: 0.69rem;
+	font-weight: 600;
+	line-height: 1.3;
+	color: var(--text-muted);
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	white-space: nowrap;
+	user-select: none;
+}
+
+button.sf-agy-service-chip {
+	appearance: none;
+	cursor: pointer;
+	box-shadow: none !important;
+	transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+button.sf-agy-service-chip:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+	border-color: var(--interactive-accent);
+}
+
+.sf-agy-dot-mini {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	flex-shrink: 0;
+	background: var(--text-faint);
+}
+
+.sf-agy-dot-mini.is-connected {
+	background: #22c55e;
+	box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+}
+
+.sf-agy-dot-mini.is-starting {
+	background: #f59e0b;
+	box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+}
+
+.sf-agy-dot-mini.is-error {
+	background: #ef4444;
+	box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22);
+}
+
+.sf-agy-dot-mini.is-processing {
+	background: #3b82f6;
+	box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.26);
+	animation: sfAgyPulse 1.3s ease-in-out infinite;
+}
+
+.sf-agy-dot-mini.is-stopped {
+	background: var(--text-faint);
+}
+
+.sf-agy-services-refresh-btn {
+	width: 22px;
+	height: 22px;
+	flex-shrink: 0;
+}
+
+.sf-agy-services-refresh-btn svg {
+	width: 12px;
+	height: 12px;
 }
 
 .sf-agy-server-top {
@@ -4214,12 +4305,6 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 	gap: 7px;
 }
 
-.sf-agy-watcher-last {
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-}
-
 .sf-agy-pill.is-error {
 	color: #dc2626;
 	border-color: rgba(220, 38, 38, 0.35);
@@ -4228,18 +4313,6 @@ mark.slideflow-comment-mark.is-partial-in-link.is-failed {
 
 .theme-dark .sf-agy-pill.is-error {
 	color: #f87171;
-}
-
-.sf-agy-pill.is-unlocked {
-	color: #15803d;
-	border-color: rgba(21, 128, 61, 0.38);
-	background: rgba(34, 197, 94, 0.1);
-}
-
-.theme-dark .sf-agy-pill.is-unlocked {
-	color: #4ade80;
-	border-color: rgba(74, 222, 128, 0.34);
-	background: rgba(34, 197, 94, 0.14);
 }
 
 .sf-agy-meta-muted {

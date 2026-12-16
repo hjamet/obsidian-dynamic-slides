@@ -494,7 +494,6 @@ export default class SlideFlowPlugin extends Plugin {
 			(leaf: WorkspaceLeaf) =>
 				new AgySidebarView(leaf, {
 					getServerSnapshot: () => this.agyServer.getSnapshot(),
-					getServerHomeUrl: () => this.agyServer.getServerHomeUrl(),
 					getConversationUrl: (convId, projId, overrideInst) =>
 						this.agyServer.getConversationUrl(convId, projId, overrideInst),
 					getWatcherSnapshot: () => this.dreamInboxWatcher.getSnapshot(),
@@ -509,12 +508,6 @@ export default class SlideFlowPlugin extends Plugin {
 					onStartServer: () => this.agyServer.start(),
 					onStopServer: () => this.agyServer.stop(),
 					onRestartServer: () => this.agyServer.restart(),
-					onStartWatcher: () => this.dreamInboxWatcher.start(),
-					onPauseWatcher: () => this.dreamInboxWatcher.pause(),
-					onResumeWatcher: () => this.dreamInboxWatcher.resume(),
-					onStopWatcher: () => this.dreamInboxWatcher.stop(),
-					onRestartWatcher: () => this.dreamInboxWatcher.restart(),
-					onPollWatcherNow: () => this.dreamInboxWatcher.pollNow(true),
 					onOpenWatcherSettings: () => this.openPluginSettings(),
 					onStartScriptWatchers: () => this.scriptWatcherEngine.start(),
 					onPauseScriptWatchers: () => this.scriptWatcherEngine.pause(),
@@ -527,14 +520,8 @@ export default class SlideFlowPlugin extends Plugin {
 						this.scriptWatcherEngine.toggleWatcherEnabled(key),
 					onRemoveSingleScriptWatcher: (key) =>
 						this.scriptWatcherEngine.removeWatcher(key),
-					onStartNordPass: () => this.nordPassKeepAlive.start(),
-					onStopNordPass: () => this.nordPassKeepAlive.stop(),
-					onCheckNordPassNow: async () => {
-						await this.nordPassKeepAlive.checkNow();
-					},
 					onOpenOralDiffsFile: () => this.openOralDiffsFile(),
-					onRebuildOralDiffs: () => this.rebuildOralDiffsFile(true),
-					onClearAllOralDiffs: () => this.clearAllOralDiffs(true),
+					onRefreshServices: () => this.refreshBackgroundServices(),
 					onRefreshAll: async () => {
 						await this.agyServer.ensureConnected();
 						await this.reviewStore.loadFromDisk();
@@ -903,6 +890,63 @@ export default class SlideFlowPlugin extends Plugin {
 			}
 		} catch (err: any) {
 			new Notice(`SlideFlow Diffs Orales (clear) : ${err?.message || String(err)}`, 7000);
+		}
+	}
+
+	/**
+	 * Single all-in-one refresh / restart control for the three compact background services
+	 * (Dream_Inbox Watcher, Oral Positive Diffs, NordPass CLI keep-alive).
+	 * Strictly non-destructive: never clears unread oral diffs and surfaces any real error.
+	 */
+	public async refreshBackgroundServices(): Promise<void> {
+		const errors: string[] = [];
+
+		// 1. Dream_Inbox Watcher: restart if stopped/error, resume if paused, poll now if active
+		const watcherSnap = this.dreamInboxWatcher.getSnapshot();
+		const watcherTask = (async () => {
+			if (watcherSnap.status === "unconfigured") return;
+			if (watcherSnap.status === "stopped" || watcherSnap.status === "error") {
+				this.dreamInboxWatcher.restart();
+				return;
+			}
+			if (watcherSnap.status === "paused") {
+				this.dreamInboxWatcher.resume();
+				return;
+			}
+			if (watcherSnap.status === "active") {
+				await this.dreamInboxWatcher.pollNow(true);
+			}
+		})().catch((err: any) => {
+			errors.push(`Watcher : ${err?.message || String(err)}`);
+		});
+
+		// 2. Oral Positive Diffs: ensure script & output file exist (non-destructive, zero clear)
+		const oralDiffsTask = (async () => {
+			if (this.settings.oralDiffsEnabled === false) return;
+			await this.ensureOralDiffsFileReady();
+		})().catch((err: any) => {
+			errors.push(`Diffs Orales : ${err?.message || String(err)}`);
+		});
+
+		// 3. NordPass CLI keep-alive: start timer if stopped + immediate silent check
+		const nordPassSnap = this.nordPassKeepAlive.getSnapshot();
+		const nordPassTask = (async () => {
+			if (this.settings.nordPassKeepAliveEnabled === false) return;
+			if (!nordPassSnap.running) {
+				this.nordPassKeepAlive.start();
+			}
+			await this.nordPassKeepAlive.checkNow();
+		})().catch((err: any) => {
+			errors.push(`NordPass : ${err?.message || String(err)}`);
+		});
+
+		await Promise.all([watcherTask, oralDiffsTask, nordPassTask]);
+		this.refreshAgySidebarViews();
+
+		if (errors.length > 0) {
+			new Notice(`SlideFlow Services — erreur(s) :\n${errors.join("\n")}`, 8000);
+		} else {
+			new Notice("SlideFlow : Watcher, Diffs Orales et NordPass actualisés.", 3000);
 		}
 	}
 
