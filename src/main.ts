@@ -46,10 +46,10 @@ import {
 } from "./markdownHighlighter";
 import {
 	canArchiveSectionNode,
-	canDeleteSectionNode,
 	deleteSlideSection,
 	extractAndArchiveSlide,
 	formatLocalDateIso,
+	resolveDeleteActionForNode,
 	resolveSubnoteTargetFolder,
 	resolveUniqueSubnotePath,
 	sanitizeHeadingToFilename,
@@ -1999,6 +1999,9 @@ export default class SlideFlowPlugin extends Plugin {
 					this.activeDiffContext.deletedSections.length > 0 ||
 					Array.from(this.activeDiffContext.slideDiffs.values()).some((s) => s.hasChanges))
 		);
+		const deleteAction = this.activeIsPdf
+			? { canDelete: false, mode: "none" as const }
+			: resolveDeleteActionForNode(this.currentNode, this.flatNodes);
 		this.activeModal.updateCockpitBar({
 			hasNoteDiff,
 			diffEnabled: this.diffEnabled,
@@ -2009,8 +2012,8 @@ export default class SlideFlowPlugin extends Plugin {
 			directCliEnabled: this.settings.directCliEnabled,
 			canArchiveCurrentSlide:
 				!this.activeIsPdf && canArchiveSectionNode(this.currentNode, this.flatNodes).canArchive,
-			canDeleteCurrentSlide:
-				!this.activeIsPdf && canDeleteSectionNode(this.currentNode, this.flatNodes).canDelete,
+			canDeleteCurrentSlide: deleteAction.canDelete,
+			deleteSlideMode: deleteAction.mode === "note" ? "note" : "section",
 			isPdfDocument: this.activeIsPdf,
 			isOriginalPdfOpen: this.activeModal.isOriginalPdfToggleActive(),
 			currentPdfPage: this.getCurrentSlidePdfPage(),
@@ -3386,7 +3389,7 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 		});
 
-		this.reviewDrawer = new ReviewDrawer(overlayEl, {
+		this.reviewDrawer = new ReviewDrawer(overlayEl, this.voiceService, {
 			onAddGeneralComment: async (
 				commentText: string,
 				images?: CommentImageAttachment[]
@@ -4402,9 +4405,9 @@ export default class SlideFlowPlugin extends Plugin {
 			return;
 		}
 
-		const eligibility = canDeleteSectionNode(this.currentNode, this.flatNodes);
-		if (!eligibility.canDelete) {
-			new Notice(eligibility.reason || "Cannot delete this slide.");
+		const deleteAction = resolveDeleteActionForNode(this.currentNode, this.flatNodes);
+		if (!deleteAction.canDelete || deleteAction.mode === "none") {
+			new Notice(deleteAction.reason || "Cannot delete this slide.");
 			return;
 		}
 
@@ -4415,6 +4418,39 @@ export default class SlideFlowPlugin extends Plugin {
 
 		const targetNode = this.currentNode;
 		const targetSourcePath = this.activeSourcePath;
+
+		if (deleteAction.mode === "note") {
+			const abstractFile = this.app.vault.getAbstractFileByPath(targetSourcePath);
+			if (!(abstractFile instanceof TFile)) {
+				new Notice("Active note file not found.");
+				return;
+			}
+			const realSubsections = this.flatNodes.filter(
+				(n) => !n.isVirtualDeleted && n.level > 1
+			).length;
+			const noteCommentsCount = this.reviewStore.getCountForNote(targetSourcePath);
+			const subHint =
+				realSubsections > 0
+					? ` (including ${realSubsections} subsection${realSubsections > 1 ? "s" : ""})`
+					: "";
+			const commentHint =
+				noteCommentsCount > 0
+					? ` (${noteCommentsCount} pending review comment${noteCommentsCount > 1 ? "s" : ""} on this note will remain in the queue unless deleted.)`
+					: "";
+			this.exitConfirmModal.open({
+				title: "Delete entire note?",
+				message: `This will move "${abstractFile.name}"${subHint} to trash (recoverable from system/Obsidian trash).${commentHint}`,
+				quotePreview: targetSourcePath,
+				confirmLabelHtml: `Delete note <strong>↵</strong>`,
+				confirmVariant: "danger",
+				confirmShortcut: "Enter",
+				cancelLabelHtml: `Cancel <strong>Esc</strong>`,
+				onConfirm: () => this.executeDeleteWholeNote(targetSourcePath),
+				onCancel: () => {},
+			});
+			return;
+		}
+
 		const realDescendants = this.collectAllDescendants(targetNode).filter(
 			(d) => !d.isVirtualDeleted
 		);
@@ -4651,6 +4687,51 @@ export default class SlideFlowPlugin extends Plugin {
 		} catch (err: any) {
 			console.error("[SlideFlow] Failed deleting slide:", err);
 			new Notice(`SlideFlow delete failed: ${err?.message || String(err)}`, 8000);
+		} finally {
+			this.isDeletingSlide = false;
+		}
+	}
+
+	/**
+	 * Moves the entire active Markdown note to trash after explicit `S` confirmation on its
+	 * sole H1 cover slide (or heading-less single-slide note), cleans unread visual & oral diffs,
+	 * and pops back to the parent note in the Document Stack (or closes SlideFlow if root).
+	 */
+	private async executeDeleteWholeNote(expectedSourcePath: string): Promise<void> {
+		if (this.isDeletingSlide) return;
+		if (!this.activeModal || this.activeSourcePath !== expectedSourcePath) return;
+
+		const abstractFile = this.app.vault.getAbstractFileByPath(expectedSourcePath);
+		if (!(abstractFile instanceof TFile)) {
+			new Notice("Active note file not found.");
+			return;
+		}
+
+		this.isDeletingSlide = true;
+		try {
+			if (this.activeModal.isMediaZoomActive()) {
+				this.activeModal.closeMediaZoom(false);
+			}
+			const deletedName = abstractFile.name;
+			await this.baselinesStore.markEntireNoteRead(expectedSourcePath);
+			this.scheduleOralDiffsSync(expectedSourcePath, null);
+			await this.app.vault.trash(abstractFile, true);
+
+			this.activeDiffContext = null;
+			this.currentNode = null;
+			this.sessionValidatedInlineDelIds.clear();
+			this.sessionValidatedSkippedChildIds.clear();
+
+			if (this.documentStack.length > 0) {
+				await this.popDocumentStack();
+			} else {
+				this.activeSourcePath = "";
+				this.closePresentation();
+			}
+			new Notice(`Moved note "${deletedName}" to trash.`, 4500);
+		} catch (err: any) {
+			console.error("[SlideFlow] Failed deleting note:", err);
+			new Notice(`SlideFlow delete note failed: ${err?.message || String(err)}`, 8000);
 		} finally {
 			this.isDeletingSlide = false;
 		}

@@ -74,6 +74,14 @@ export interface DeleteEligibility {
 	reason?: string;
 }
 
+export type DeleteSlideMode = "none" | "section" | "note";
+
+export interface DeleteActionPlan {
+	canDelete: boolean;
+	mode: DeleteSlideMode;
+	reason?: string;
+}
+
 export interface DeleteSlideResult {
 	ok: boolean;
 	reason?: string;
@@ -187,6 +195,38 @@ export function canDeleteSectionNode(
 		}
 	}
 	return { canDelete: true };
+}
+
+/**
+ * Resolves what the `S` (Delete) shortcut should delete on the active slide:
+ * - On any subsection (or multi-H1 section): delete that section from the Markdown note (`"section"`).
+ * - On a note's sole H1 cover slide or heading-less single-slide note: move the entire note to trash (`"note"`).
+ * - On virtual deleted diff placeholders or missing slides: disabled (`"none"`).
+ */
+export function resolveDeleteActionForNode(
+	node: SectionNode | null | undefined,
+	flatNodes: SectionNode[]
+): DeleteActionPlan {
+	if (!node) {
+		return { canDelete: false, mode: "none", reason: "No active slide to delete." };
+	}
+	if (node.isVirtualDeleted) {
+		return {
+			canDelete: false,
+			mode: "none",
+			reason: "This deleted diff section is already absent from the note.",
+		};
+	}
+	if (node.level <= 0) {
+		return { canDelete: true, mode: "note" };
+	}
+	if (node.level === 1) {
+		const realH1Count = flatNodes.filter((n) => !n.isVirtualDeleted && n.level === 1).length;
+		if (realH1Count <= 1) {
+			return { canDelete: true, mode: "note" };
+		}
+	}
+	return { canDelete: true, mode: "section" };
 }
 
 /**

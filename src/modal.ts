@@ -118,6 +118,7 @@ export interface CockpitBarState {
 	directCliEnabled: boolean;
 	canArchiveCurrentSlide: boolean;
 	canDeleteCurrentSlide: boolean;
+	deleteSlideMode?: "section" | "note";
 	isPdfDocument?: boolean;
 	isOriginalPdfOpen?: boolean;
 	currentPdfPage?: number | null;
@@ -1292,6 +1293,15 @@ export class PresentationModal extends Component {
 
 		this.archiveBtnEl.style.display = state.canArchiveCurrentSlide ? "inline-flex" : "none";
 		this.deleteBtnEl.style.display = state.canDeleteCurrentSlide ? "inline-flex" : "none";
+		if (state.canDeleteCurrentSlide) {
+			if (state.deleteSlideMode === "note") {
+				this.deleteBtnEl.innerHTML = `<span>Delete note</span> <strong>S</strong>`;
+				this.deleteBtnEl.setAttribute("title", "Move entire note to trash (S)");
+			} else {
+				this.deleteBtnEl.innerHTML = `<span>Delete</span> <strong>S</strong>`;
+				this.deleteBtnEl.setAttribute("title", "Delete current slide from note (S)");
+			}
+		}
 
 		if (state.totalPendingCommentsCount > 0) {
 			this.queueBtnEl.style.display = "inline-flex";

@@ -6,6 +6,7 @@
  * - Enter               : jump to slide AND open the selected comment for editing
  * - Delete              : open inline confirmation modal (Enter confirms, Esc cancels)
  * - Ctrl+I              : focus general comment input at bottom (Enter submits, Shift+Enter newline, Esc blurs)
+ * - Ctrl+M              : toggle local Faster-Whisper voice dictation in general comment input
  * - Ctrl+Enter          : copy XML (clipboard mode) or launch CLI & move batch to WIP (direct CLI mode)
  * - Esc / R             : close drawer
  *
@@ -21,6 +22,7 @@ import {
 	ReviewComment,
 } from "./reviewStore";
 import { stripHeadingLinksToPlainText } from "./headingUtils";
+import { MIC_ICON_SVG, VoiceDictationService, VoiceProgressUpdate } from "./voiceDictation";
 import {
 	COMMENT_IMAGE_ICON_SVG,
 	CommentImageAttachment,
@@ -53,8 +55,15 @@ export interface ReviewDrawerCallbacks {
 	onClose: () => void;
 }
 
+interface StopGeneralVoiceResult {
+	ok: boolean;
+	text: string;
+	hadError: boolean;
+}
+
 export class ReviewDrawer {
 	private parentEl: HTMLElement;
+	private voiceService: VoiceDictationService;
 	private callbacks: ReviewDrawerCallbacks;
 	private confirmModal: ConfirmOverlayModal;
 
@@ -66,13 +75,25 @@ export class ReviewDrawer {
 	private generalImagesStripEl: HTMLElement | null = null;
 	private generalFileInputEl: HTMLInputElement | null = null;
 	private generalInputEl: HTMLTextAreaElement | null = null;
+	private generalMicBtnEl: HTMLButtonElement | null = null;
 	private generalAddBtnEl: HTMLButtonElement | null = null;
+	private generalVoiceFeedbackEl: HTMLElement | null = null;
+	private generalVoiceStatusEl: HTMLElement | null = null;
+	private generalVoiceProgressPctEl: HTMLElement | null = null;
+	private generalVoiceMeterTrackEl: HTMLElement | null = null;
+	private generalVoiceLevelFillEl: HTMLElement | null = null;
 	private primaryBtnEl: HTMLButtonElement | null = null;
 	private copyDiscardBtnEl: HTMLButtonElement | null = null;
 	private clearBtnEl: HTMLButtonElement | null = null;
 
 	private isOpenFlag: boolean = false;
 	private isSubmittingGeneral: boolean = false;
+	private isStartingVoice: boolean = false;
+	private voiceStartPromise: Promise<boolean> | null = null;
+	private isBusyTranscribing: boolean = false;
+	private ownsActiveVoiceRecording: boolean = false;
+	private recStartTime: number = 0;
+	private recTimerId: number | null = null;
 	private directCliEnabled: boolean = false;
 	private cliDisplayName: string = "CLI";
 	private wipBatchCount: number = 0;
@@ -86,8 +107,13 @@ export class ReviewDrawer {
 	private boundKeyHandler: (evt: KeyboardEvent) => void;
 	private boundPasteHandler: (evt: ClipboardEvent) => void;
 
-	constructor(parentEl: HTMLElement, callbacks: ReviewDrawerCallbacks) {
+	constructor(
+		parentEl: HTMLElement,
+		voiceService: VoiceDictationService,
+		callbacks: ReviewDrawerCallbacks
+	) {
 		this.parentEl = parentEl;
+		this.voiceService = voiceService;
 		this.callbacks = callbacks;
 		this.confirmModal = new ConfirmOverlayModal(parentEl);
 		this.boundKeyHandler = this.handleKeyDown.bind(this);
@@ -139,7 +165,7 @@ export class ReviewDrawer {
 		});
 
 		const hintsEl = panelEl.createDiv({ cls: "slideflow-drawer-hints" });
-		hintsEl.innerHTML = `<span><strong>↑↓</strong> select</span><span><strong>↵</strong> edit</span><span><strong>Del</strong> delete</span><span><strong>Ctrl+I</strong> general</span><span><strong>Ctrl+↵</strong> ${this.directCliEnabled ? `send to ${this.cliDisplayName}` : "copy XML"}</span>`;
+		hintsEl.innerHTML = `<span><strong>↑↓</strong> select</span><span><strong>↵</strong> edit</span><span><strong>Del</strong> delete</span><span><strong>Ctrl+I</strong> general</span><span><strong>Ctrl+M</strong> voice</span><span><strong>Ctrl+↵</strong> ${this.directCliEnabled ? `send to ${this.cliDisplayName}` : "copy XML"}</span>`;
 
 		this.listEl = panelEl.createDiv({ cls: "slideflow-drawer-list" });
 		this.renderList();
@@ -194,18 +220,41 @@ export class ReviewDrawer {
 			if (this.generalFileInputEl) this.generalFileInputEl.value = "";
 		});
 
+		this.generalVoiceFeedbackEl = this.generalBoxEl.createDiv({
+			cls: "slideflow-comment-voice-feedback",
+		});
+		this.generalVoiceFeedbackEl.style.display = "none";
+		const voiceStatusRow = this.generalVoiceFeedbackEl.createDiv({
+			cls: "slideflow-comment-status-row",
+		});
+		this.generalVoiceStatusEl = voiceStatusRow.createDiv({ cls: "slideflow-comment-status" });
+		this.generalVoiceProgressPctEl = voiceStatusRow.createDiv({
+			cls: "slideflow-comment-progress-pct",
+		});
+		this.generalVoiceMeterTrackEl = this.generalVoiceFeedbackEl.createDiv({
+			cls: "slideflow-voice-meter-track",
+		});
+		this.generalVoiceLevelFillEl = this.generalVoiceMeterTrackEl.createDiv({
+			cls: "slideflow-voice-meter-fill",
+		});
+
 		const generalRowEl = this.generalBoxEl.createDiv({ cls: "slideflow-drawer-general-row" });
 		this.generalInputEl = generalRowEl.createEl("textarea", {
 			cls: "slideflow-drawer-general-input",
 			attr: {
 				rows: "2",
 				placeholder:
-					"Add a general comment… (Ctrl+I · Ctrl+V image · Enter to add, Shift+Enter newline)",
+					"Add a general comment… (Ctrl+I · Ctrl+M voice · Ctrl+V image · Enter to add)",
 			},
 		});
 		this.generalInputEl.addEventListener("input", () => {
 			this.autoResizeGeneralInput();
 			this.updateGeneralAddButtonState();
+		});
+		this.generalInputEl.addEventListener("focus", () => {
+			if (this.isGeneralVoiceCaptureActive() || this.isBusyTranscribing) {
+				this.generalInputEl?.blur();
+			}
 		});
 
 		const generalImgBtn = generalRowEl.createEl("button", {
@@ -220,6 +269,20 @@ export class ReviewDrawer {
 		generalImgBtn.addEventListener("click", (evt) => {
 			evt.stopPropagation();
 			this.generalFileInputEl?.click();
+		});
+
+		this.generalMicBtnEl = generalRowEl.createEl("button", {
+			cls: "slideflow-drawer-general-mic-btn",
+			attr: {
+				type: "button",
+				title: "Voice dictation (Ctrl+M)",
+				"aria-label": "Toggle voice dictation in general comment (Ctrl+M)",
+			},
+		});
+		this.generalMicBtnEl.innerHTML = MIC_ICON_SVG;
+		this.generalMicBtnEl.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			void this.toggleGeneralVoiceDictation();
 		});
 
 		this.generalAddBtnEl = generalRowEl.createEl("button", {
@@ -301,6 +364,13 @@ export class ReviewDrawer {
 			return;
 		}
 
+		// Block plain-text paste into general textarea while voice capture is active
+		if (this.isGeneralVoiceCaptureActive() || this.isBusyTranscribing) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			return;
+		}
+
 		// Electron native clipboard fallback (Windows Snipping Tool / raw DIB bitmaps)
 		const pngBuf = readElectronClipboardImagePng(dt);
 		if (pngBuf) {
@@ -379,6 +449,231 @@ export class ReviewDrawer {
 		}
 	}
 
+	private isGeneralVoiceCaptureActive(): boolean {
+		return this.isStartingVoice || (this.ownsActiveVoiceRecording && this.voiceService.isRecording());
+	}
+
+	private setGeneralInputVoiceLocked(locked: boolean): void {
+		if (this.generalInputEl) {
+			this.generalInputEl.readOnly = locked;
+			this.generalInputEl.toggleClass("is-voice-locked", locked);
+			if (locked && document.activeElement === this.generalInputEl) {
+				this.generalInputEl.blur();
+			}
+		}
+		if (this.generalBoxEl) {
+			this.generalBoxEl.toggleClass("is-voice-capturing", locked);
+		}
+	}
+
+	private setGeneralVoiceStatus(
+		msg: string,
+		mode: "hidden" | "idle" | "recording" | "busy" | "error" = "idle",
+		progressPercent: number | null = null
+	): void {
+		if (!this.generalVoiceFeedbackEl || !this.generalVoiceStatusEl) return;
+		if (mode === "hidden" || !msg) {
+			this.generalVoiceFeedbackEl.style.display = "none";
+			this.generalVoiceMeterTrackEl?.removeClass("is-progress", "is-indeterminate");
+			if (this.generalVoiceProgressPctEl) this.generalVoiceProgressPctEl.setText("");
+			return;
+		}
+		this.generalVoiceFeedbackEl.style.display = "flex";
+		this.generalVoiceStatusEl.setText(msg);
+		this.generalVoiceStatusEl.removeClass("is-recording", "is-busy", "is-error");
+		if (mode === "recording") this.generalVoiceStatusEl.addClass("is-recording");
+		if (mode === "busy") this.generalVoiceStatusEl.addClass("is-busy");
+		if (mode === "error") this.generalVoiceStatusEl.addClass("is-error");
+
+		if (this.generalVoiceMeterTrackEl && this.generalVoiceLevelFillEl) {
+			if (mode === "busy") {
+				this.generalVoiceMeterTrackEl.style.display = "block";
+				this.generalVoiceMeterTrackEl.addClass("is-progress");
+				if (progressPercent !== null && Number.isFinite(progressPercent)) {
+					const clamped = Math.max(0, Math.min(100, Math.round(progressPercent)));
+					this.generalVoiceMeterTrackEl.removeClass("is-indeterminate");
+					this.generalVoiceLevelFillEl.style.width = `${clamped}%`;
+					if (this.generalVoiceProgressPctEl) {
+						this.generalVoiceProgressPctEl.setText(`${clamped}%`);
+					}
+				} else {
+					this.generalVoiceMeterTrackEl.addClass("is-indeterminate");
+					this.generalVoiceLevelFillEl.style.width = "";
+					if (this.generalVoiceProgressPctEl) this.generalVoiceProgressPctEl.setText("");
+				}
+			} else if (mode === "recording") {
+				this.generalVoiceMeterTrackEl.style.display = "block";
+				this.generalVoiceMeterTrackEl.removeClass("is-progress", "is-indeterminate");
+				if (this.generalVoiceProgressPctEl) this.generalVoiceProgressPctEl.setText("");
+			} else {
+				this.generalVoiceMeterTrackEl.style.display = "none";
+				this.generalVoiceMeterTrackEl.removeClass("is-progress", "is-indeterminate");
+				this.generalVoiceLevelFillEl.style.width = "0%";
+				if (this.generalVoiceProgressPctEl) this.generalVoiceProgressPctEl.setText("");
+			}
+		}
+	}
+
+	private stopGeneralRecTimer(): void {
+		if (this.recTimerId !== null) {
+			window.clearInterval(this.recTimerId);
+			this.recTimerId = null;
+		}
+		if (this.generalVoiceLevelFillEl) {
+			this.generalVoiceLevelFillEl.style.width = "0%";
+		}
+	}
+
+	private cancelGeneralVoiceCapture(): void {
+		this.stopGeneralRecTimer();
+		this.isStartingVoice = false;
+		this.voiceStartPromise = null;
+		this.generalMicBtnEl?.removeClass("is-recording");
+		if (this.ownsActiveVoiceRecording && this.voiceService.isRecording()) {
+			this.voiceService.cancelRecording();
+		}
+		this.ownsActiveVoiceRecording = false;
+		this.setGeneralInputVoiceLocked(false);
+		this.setGeneralVoiceStatus("", "hidden");
+		this.updateGeneralAddButtonState();
+		this.focusGeneralInput();
+	}
+
+	private async toggleGeneralVoiceDictation(): Promise<void> {
+		if (this.isBusyTranscribing) return;
+		if (this.isGeneralVoiceCaptureActive()) {
+			await this.stopGeneralVoiceOnly();
+		} else {
+			await this.startGeneralVoiceDictation();
+		}
+	}
+
+	private async stopGeneralVoiceOnly(): Promise<void> {
+		if (this.voiceStartPromise) {
+			const started = await this.voiceStartPromise;
+			if (!started || !this.isOpenFlag) return;
+		}
+		if (this.ownsActiveVoiceRecording && this.voiceService.isRecording()) {
+			await this.stopGeneralVoiceAndAppend();
+		}
+	}
+
+	private startGeneralVoiceDictation(): Promise<boolean> {
+		if (this.isBusyTranscribing || this.voiceService.isRecording()) {
+			return Promise.resolve(this.ownsActiveVoiceRecording && this.voiceService.isRecording());
+		}
+		if (this.voiceStartPromise) {
+			return this.voiceStartPromise;
+		}
+
+		this.isStartingVoice = true;
+		this.setGeneralInputVoiceLocked(true);
+		this.setGeneralVoiceStatus("Starting microphone…", "busy", null);
+		this.updateGeneralAddButtonState();
+
+		const runStart = async (): Promise<boolean> => {
+			try {
+				await this.voiceService.startRecording((level) => {
+					if (this.generalVoiceLevelFillEl && this.ownsActiveVoiceRecording && this.voiceService.isRecording()) {
+						this.generalVoiceLevelFillEl.style.width = `${Math.round(level * 100)}%`;
+					}
+				});
+				if (!this.isOpenFlag) {
+					this.voiceService.cancelRecording();
+					return false;
+				}
+				this.ownsActiveVoiceRecording = true;
+				this.recStartTime = Date.now();
+				this.generalMicBtnEl?.addClass("is-recording");
+				const updateElapsed = () => {
+					const secs = Math.floor((Date.now() - this.recStartTime) / 1000);
+					const mm = Math.floor(secs / 60);
+					const ss = String(secs % 60).padStart(2, "0");
+					const bgProgress = this.voiceService.isEngineBootstrapping()
+						? this.voiceService.getCurrentProgress()
+						: null;
+					const bgHint =
+						bgProgress && bgProgress.stage !== "ready"
+							? bgProgress.percent !== null
+								? ` · Engine ${bgProgress.percent}%`
+								: " · Engine preparing…"
+							: "";
+					this.setGeneralVoiceStatus(
+						`Listening ${mm}:${ss}${bgHint} · Ctrl+M stop · Enter add`,
+						"recording"
+					);
+				};
+				updateElapsed();
+				this.recTimerId = window.setInterval(updateElapsed, 250);
+				this.updateGeneralAddButtonState();
+				return true;
+			} catch (err: any) {
+				const msg = err?.message || String(err);
+				this.ownsActiveVoiceRecording = false;
+				this.setGeneralInputVoiceLocked(false);
+				this.setGeneralVoiceStatus(`Mic error: ${msg}`, "error");
+				new Notice(`SlideFlow mic: ${msg}`);
+				return false;
+			} finally {
+				this.isStartingVoice = false;
+				this.voiceStartPromise = null;
+				this.updateGeneralAddButtonState();
+			}
+		};
+
+		this.voiceStartPromise = runStart();
+		return this.voiceStartPromise;
+	}
+
+	private async stopGeneralVoiceAndAppend(): Promise<StopGeneralVoiceResult> {
+		this.stopGeneralRecTimer();
+		this.generalMicBtnEl?.removeClass("is-recording");
+		this.ownsActiveVoiceRecording = false;
+		this.isBusyTranscribing = true;
+		this.setGeneralInputVoiceLocked(true);
+		this.updateGeneralAddButtonState();
+
+		try {
+			const res = await this.voiceService.stopAndTranscribe((update: VoiceProgressUpdate) => {
+				if (!this.isOpenFlag) return;
+				this.setGeneralVoiceStatus(update.message, "busy", update.percent);
+			});
+
+			if (!this.isOpenFlag) {
+				return { ok: false, text: "", hadError: false };
+			}
+
+			const text = (res.text || "").trim();
+			if (text && this.generalInputEl) {
+				const existing = this.generalInputEl.value;
+				const sep =
+					existing.trim().length > 0 && !existing.endsWith(" ") && !existing.endsWith("\n")
+						? " "
+						: "";
+				this.generalInputEl.value = `${existing}${sep}${text}`;
+				this.autoResizeGeneralInput();
+				this.setGeneralVoiceStatus("", "hidden");
+				return { ok: true, text, hadError: false };
+			}
+			this.setGeneralVoiceStatus("No speech detected. Press Ctrl+M to retry.", "idle");
+			return { ok: false, text: "", hadError: false };
+		} catch (err: any) {
+			const msg = err?.message || String(err);
+			if (this.isOpenFlag) {
+				this.setGeneralVoiceStatus(`Whisper error: ${msg}`, "error");
+				new Notice(`SlideFlow Whisper: ${msg}`);
+			}
+			return { ok: false, text: "", hadError: true };
+		} finally {
+			this.isBusyTranscribing = false;
+			if (this.isOpenFlag) {
+				this.setGeneralInputVoiceLocked(false);
+				this.updateGeneralAddButtonState();
+				this.focusGeneralInput();
+			}
+		}
+	}
+
 	private hasGeneralDraft(): boolean {
 		const text = this.generalInputEl?.value.trim() || "";
 		return text.length > 0 || this.generalAttachedImages.length > 0;
@@ -386,6 +681,7 @@ export class ReviewDrawer {
 
 	public focusGeneralInput(): void {
 		if (!this.isOpenFlag || !this.generalInputEl) return;
+		if (this.isGeneralVoiceCaptureActive() || this.isBusyTranscribing) return;
 		this.generalInputEl.focus();
 		const len = this.generalInputEl.value.length;
 		this.generalInputEl.setSelectionRange(len, len);
@@ -400,11 +696,29 @@ export class ReviewDrawer {
 
 	private updateGeneralAddButtonState(): void {
 		if (!this.generalAddBtnEl || !this.generalInputEl) return;
-		this.generalAddBtnEl.disabled = this.isSubmittingGeneral || !this.hasGeneralDraft();
+		const canStopAndSubmitVoice =
+			this.ownsActiveVoiceRecording && this.voiceService.isRecording();
+		this.generalAddBtnEl.disabled =
+			this.isSubmittingGeneral ||
+			this.isBusyTranscribing ||
+			this.isStartingVoice ||
+			(!this.hasGeneralDraft() && !canStopAndSubmitVoice);
 	}
 
 	private async submitGeneralComment(): Promise<boolean> {
-		if (!this.generalInputEl || this.isSubmittingGeneral) return false;
+		if (!this.generalInputEl || this.isSubmittingGeneral || this.isBusyTranscribing) return false;
+
+		if (this.voiceStartPromise) {
+			const started = await this.voiceStartPromise;
+			if (!started || !this.isOpenFlag) return false;
+		}
+		if (this.ownsActiveVoiceRecording && this.voiceService.isRecording()) {
+			const voiceRes = await this.stopGeneralVoiceAndAppend();
+			if (!this.isOpenFlag || !voiceRes.ok || !voiceRes.text) {
+				return false;
+			}
+		}
+
 		const trimmed = this.generalInputEl.value.trim();
 		const imagesToSubmit = [...this.generalAttachedImages];
 		if (!trimmed && imagesToSubmit.length === 0) return false;
@@ -743,6 +1057,77 @@ export class ReviewDrawer {
 		if (!this.isOpenFlag) return;
 		if (this.confirmModal.isOpen()) return;
 
+		if (this.isBusyTranscribing) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			if (evt.key === "Escape" || evt.code === "Escape") {
+				this.close(true);
+			}
+			return;
+		}
+
+		// Ctrl+M / Cmd+M -> Toggle voice dictation for the general comment input (from anywhere in the drawer)
+		if (
+			(evt.ctrlKey || evt.metaKey) &&
+			!evt.altKey &&
+			!evt.shiftKey &&
+			evt.key.toLowerCase() === "m"
+		) {
+			evt.preventDefault();
+			evt.stopPropagation();
+			if (!evt.repeat) {
+				void this.toggleGeneralVoiceDictation();
+			}
+			return;
+		}
+
+		// While recording voice for the general comment input: textarea is locked.
+		// Esc cancels recording; Enter stops, transcribes & adds comment; Ctrl+Enter adds & runs primary action.
+		if (this.isGeneralVoiceCaptureActive()) {
+			if (evt.key === "Escape" || evt.code === "Escape") {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (!evt.repeat) {
+					this.cancelGeneralVoiceCapture();
+				}
+				return;
+			}
+			if ((evt.ctrlKey || evt.metaKey) && (evt.key === "Enter" || evt.code === "Enter")) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (!evt.repeat) {
+					void (async () => {
+						const added = await this.submitGeneralComment();
+						if (added && this.isOpenFlag && this.comments.length > 0) {
+							await this.callbacks.onPrimaryAction();
+						}
+					})();
+				}
+				return;
+			}
+			if (
+				(evt.key === "Enter" || evt.code === "Enter") &&
+				!evt.shiftKey &&
+				!evt.ctrlKey &&
+				!evt.metaKey &&
+				!evt.altKey
+			) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (!evt.repeat) {
+					void this.submitGeneralComment();
+				}
+				return;
+			}
+			if ((evt.ctrlKey || evt.metaKey) && evt.key.toLowerCase() === "v") {
+				evt.stopPropagation();
+				return;
+			}
+			evt.preventDefault();
+			evt.stopPropagation();
+			return;
+		}
+
 		if (
 			(evt.ctrlKey || evt.metaKey) &&
 			!evt.altKey &&
@@ -862,6 +1247,14 @@ export class ReviewDrawer {
 		this.parentEl.removeClass("is-review-drawer-open");
 		if (!this.isOpenFlag && !this.backdropEl) return;
 		this.isOpenFlag = false;
+		this.isStartingVoice = false;
+		this.voiceStartPromise = null;
+		this.isBusyTranscribing = false;
+		this.stopGeneralRecTimer();
+		if (this.ownsActiveVoiceRecording && this.voiceService.isRecording()) {
+			this.voiceService.cancelRecording();
+		}
+		this.ownsActiveVoiceRecording = false;
 		window.removeEventListener("keydown", this.boundKeyHandler, true);
 		window.removeEventListener("paste", this.boundPasteHandler, true);
 		for (const p of this.generalCreatedTempPaths) {
@@ -880,7 +1273,13 @@ export class ReviewDrawer {
 		this.generalImagesStripEl = null;
 		this.generalFileInputEl = null;
 		this.generalInputEl = null;
+		this.generalMicBtnEl = null;
 		this.generalAddBtnEl = null;
+		this.generalVoiceFeedbackEl = null;
+		this.generalVoiceStatusEl = null;
+		this.generalVoiceProgressPctEl = null;
+		this.generalVoiceMeterTrackEl = null;
+		this.generalVoiceLevelFillEl = null;
 		this.primaryBtnEl = null;
 		this.copyDiscardBtnEl = null;
 		this.clearBtnEl = null;
