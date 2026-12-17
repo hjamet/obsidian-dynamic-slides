@@ -116,10 +116,201 @@ export interface DreamInboxOrchestratorLaunchResult {
 	rotatedReason?: string | null;
 }
 
+export interface DreamInboxDiffValidationsParseResult {
+	diffIds: string[];
+	foundBlock: boolean;
+	cleanedContent: string;
+}
+
+const DIFF_ID_LINE_RE = /^(?:[-*+•]\s+)?`?(diff_[0-9a-f]{8,16})`?$/i;
+const VALIDATION_HEADING_RE =
+	/^(?:#{1,6}\s*)?(?:\d+\.\s*)?validation\s+(?:des\s+)?diffs?\s+orales?\b/i;
+const GDOC_CODE_MARKER_RE = /^[\uE000-\uF8FF\s]*$/;
+const MD_FENCE_LINE_RE = /^ {0,3}(?:`{3,}|~{3,})[^\n]*$/;
+const HR_LINE_RE = /^ {0,3}(?:\*\s*\*\s*\*[\*\s]*|-\s*-\s*-[-\s]*|_\s*_\s*_[_\s]*)$/;
+
+function stripGdocCodeMarkers(line: string): string {
+	return line.replace(/[\uE000-\uF8FF]/g, "").trim();
+}
+
+/**
+ * Pure deterministic parser for the fixed `[DIFF_VALIDATIONS] ... [/DIFF_VALIDATIONS]` section
+ * appended by Gemini at the end of `Dream_Inbox` Google Docs.
+ *
+ * Safety invariants:
+ * - Only accepts real content-anchored diff IDs (`diff_<8..16 hex>`), never placeholder examples
+ *   like `<id_diff_1>` quoted in prose/documentation.
+ * - Handles Google Docs `text/plain` exports (BOM, CRLF, Private-Use code-block markers `\uEC03`/`\uEC02`,
+ *   optional Markdown fences, optional bullets/backticks, and preceding `## 4. Validation Diffs Orales...`
+ *   heading + optional `---` separator).
+ * - Strips every valid validation block cleanly before the document is archived & forwarded to the
+ *   Orchestrator so LLM agents never duplicate validation work.
+ */
+export function extractAndStripDreamInboxDiffValidations(
+	rawContent: string
+): DreamInboxDiffValidationsParseResult {
+	if (!rawContent) {
+		return { diffIds: [], foundBlock: false, cleanedContent: rawContent };
+	}
+
+	const hasBom = rawContent.startsWith("\uFEFF");
+	const hasCrlf = rawContent.includes("\r\n");
+	const body = hasBom ? rawContent.slice(1) : rawContent;
+	const lines = body.replace(/\r\n/g, "\n").split("\n");
+
+	const collectedIds: string[] = [];
+	const seenIds = new Set<string>();
+	const rangesToRemove: Array<{ start: number; end: number }> = [];
+
+	let i = 0;
+	while (i < lines.length) {
+		const cleanedOpen = stripGdocCodeMarkers(lines[i]);
+		if (cleanedOpen.toUpperCase() !== "[DIFF_VALIDATIONS]") {
+			i += 1;
+			continue;
+		}
+
+		let closeIdx = -1;
+		for (let j = i + 1; j < lines.length; j++) {
+			if (stripGdocCodeMarkers(lines[j]).toUpperCase() === "[/DIFF_VALIDATIONS]") {
+				closeIdx = j;
+				break;
+			}
+		}
+		if (closeIdx === -1) {
+			i += 1;
+			continue;
+		}
+
+		// Validate interior lines: every non-empty line must be a genuine `diff_<hex>` ID
+		const blockIds: string[] = [];
+		let allValid = true;
+		for (let k = i + 1; k < closeIdx; k++) {
+			const cleanLine = stripGdocCodeMarkers(lines[k]);
+			if (!cleanLine) continue;
+			const m = cleanLine.match(DIFF_ID_LINE_RE);
+			if (!m) {
+				allValid = false;
+				break;
+			}
+			blockIds.push(m[1].toLowerCase());
+		}
+
+		// Allow an empty block ONLY if nothing substantive follows it (tail empty block)
+		const hasTrailingContent = lines
+			.slice(closeIdx + 1)
+			.some((l) => {
+				const c = stripGdocCodeMarkers(l);
+				return Boolean(c) && !MD_FENCE_LINE_RE.test(c);
+			});
+
+		if (!allValid || (blockIds.length === 0 && hasTrailingContent)) {
+			i = closeIdx + 1;
+			continue;
+		}
+
+		for (const id of blockIds) {
+			if (!seenIds.has(id)) {
+				seenIds.add(id);
+				collectedIds.push(id);
+			}
+		}
+
+		// Expand range cleanly to include enclosing code fence/gdoc markers & preceding validation heading
+		let rangeStart = i;
+		let rangeEnd = closeIdx;
+
+		// Include optional closing fence or stray Google Docs code-block marker right after [/DIFF_VALIDATIONS]
+		while (rangeEnd + 1 < lines.length) {
+			const nextRaw = lines[rangeEnd + 1];
+			const nextClean = stripGdocCodeMarkers(nextRaw);
+			if (
+				(nextRaw.trim() !== "" && GDOC_CODE_MARKER_RE.test(nextRaw)) ||
+				MD_FENCE_LINE_RE.test(nextClean)
+			) {
+				rangeEnd += 1;
+				continue;
+			}
+			break;
+		}
+
+		// Look upward for optional opening fence, blank lines, dedicated validation heading, and optional `---`
+		let cursor = rangeStart - 1;
+		while (cursor >= 0) {
+			const rawLine = lines[cursor];
+			const cleanLine = stripGdocCodeMarkers(rawLine);
+			if (!cleanLine || MD_FENCE_LINE_RE.test(cleanLine)) {
+				cursor -= 1;
+				continue;
+			}
+			if (VALIDATION_HEADING_RE.test(cleanLine)) {
+				rangeStart = cursor;
+				// Also eat optional blank lines + horizontal rule immediately above the heading
+				let above = cursor - 1;
+				while (above >= 0 && !stripGdocCodeMarkers(lines[above])) {
+					above -= 1;
+				}
+				if (above >= 0 && HR_LINE_RE.test(stripGdocCodeMarkers(lines[above]))) {
+					rangeStart = above;
+				}
+			} else if (cursor < rangeStart - 1) {
+				// Keep fence/gdoc-marker immediately above [DIFF_VALIDATIONS] inside removal range
+				for (let f = cursor + 1; f < rangeStart; f++) {
+					const fc = stripGdocCodeMarkers(lines[f]);
+					if ((lines[f].trim() !== "" && GDOC_CODE_MARKER_RE.test(lines[f])) || MD_FENCE_LINE_RE.test(fc)) {
+						rangeStart = f;
+						break;
+					}
+				}
+			}
+			break;
+		}
+
+		// Also include blank lines immediately preceding rangeStart so no awkward trailing blanks remain
+		while (rangeStart > 0 && !stripGdocCodeMarkers(lines[rangeStart - 1])) {
+			rangeStart -= 1;
+		}
+
+		rangesToRemove.push({ start: rangeStart, end: rangeEnd });
+		i = rangeEnd + 1;
+	}
+
+	if (rangesToRemove.length === 0) {
+		return { diffIds: [], foundBlock: false, cleanedContent: rawContent };
+	}
+
+	const keptLines: string[] = [];
+	let lineIdx = 0;
+	for (const r of rangesToRemove) {
+		while (lineIdx < r.start) {
+			keptLines.push(lines[lineIdx]);
+			lineIdx += 1;
+		}
+		lineIdx = Math.max(lineIdx, r.end + 1);
+	}
+	while (lineIdx < lines.length) {
+		keptLines.push(lines[lineIdx]);
+		lineIdx += 1;
+	}
+
+	const eol = hasCrlf ? "\r\n" : "\n";
+	const joined = keptLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	const cleaned = joined ? `${hasBom ? "\uFEFF" : ""}${joined.replace(/\n/g, eol)}` : "";
+	return {
+		diffIds: collectedIds,
+		foundBlock: true,
+		cleanedContent: cleaned,
+	};
+}
+
 export interface DreamInboxWatcherCallbacks {
 	getConfig: () => DreamInboxWatcherConfig;
 	onFolderIdResolved?: (folderId: string) => void;
 	onNotify?: (message: string, durationMs?: number) => void;
+	onValidateOralDiffIds?: (
+		diffIds: string[],
+		file: DriveInboxFile
+	) => Promise<{ validatedCount: number; skippedCount: number; staleCount?: number } | void>;
 	isHubConversationRunning?: (conversationId: string) => Promise<boolean>;
 	onDocumentsQueuedForActiveOrchestrator?: (
 		orchestrator: ActiveOrchestratorRecord,
@@ -928,11 +1119,47 @@ export class DreamInboxWatcher {
 			// Document content & metadata are verified stable across >= 1 full poll interval
 			this.status = "processing";
 			this.currentFileName = file.name;
-			this.statusDetail = `Archivage : ${file.name}`;
+			this.statusDetail = `Traitement : ${file.name}`;
 			this.emit();
 
-			// Step 1: Persist verified local archive outside vault
-			archivedPath = writeDreamInboxLocalArchive(archiveDir, file, content);
+			// Step 0.5: Purely deterministic Oral Positive Diffs validation (`[DIFF_VALIDATIONS]`)
+			// Runs in code without involving any LLM agent and strips the validation block before archival.
+			const validationParse = extractAndStripDreamInboxDiffValidations(content);
+			if (validationParse.diffIds.length > 0 && this.callbacks.onValidateOralDiffIds) {
+				this.statusDetail = `Validation diffs orales (${validationParse.diffIds.length}) : ${file.name}`;
+				this.emit();
+				await this.callbacks.onValidateOralDiffIds(validationParse.diffIds, file);
+			}
+
+			// Edge case: if the document contained ONLY a `[DIFF_VALIDATIONS]` block and no directives,
+			// trash it cleanly on Drive without waking the Orchestrator.
+			if (validationParse.foundBlock && !validationParse.cleanedContent.trim()) {
+				this.statusDetail = `Suppression Drive : ${file.name}`;
+				this.emit();
+				await this.driveClient.trashFile(file.id);
+				this.pendingStability.delete(file.id);
+				this.processedCount += 1;
+				this.recordProcessed({
+					fileId: file.id,
+					fileName: file.name,
+					archivedPath: "",
+					conversationId: null,
+					jobId: null,
+					processedAt: new Date().toISOString(),
+					status: "launched",
+					error: null,
+				});
+				return null;
+			}
+
+			const contentForArchive = validationParse.foundBlock
+				? validationParse.cleanedContent
+				: content;
+
+			// Step 1: Persist verified local archive outside vault (with `[DIFF_VALIDATIONS]` stripped)
+			this.statusDetail = `Archivage : ${file.name}`;
+			this.emit();
+			archivedPath = writeDreamInboxLocalArchive(archiveDir, file, contentForArchive);
 
 			// Step 2: Trash on Google Drive & strictly verify BEFORE enqueuing
 			this.statusDetail = `Suppression Drive : ${file.name}`;

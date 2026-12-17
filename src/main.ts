@@ -159,6 +159,7 @@ import {
 import {
 	DEFAULT_ORAL_DIFFS_REL_PATH,
 	ensureOralPositiveDiffsScript,
+	isNoteTrackedInOralDiffs,
 	ORAL_DIFFS_STATE_REL_PATH,
 	OralDiffsSnapshot,
 	readOralDiffsSnapshot,
@@ -296,6 +297,7 @@ export default class SlideFlowPlugin extends Plugin {
 	private quotaTracker!: QuotaTracker;
 	private knownRunningJobIds: Set<string> = new Set();
 	private unsubJobsForQuotas: (() => void) | null = null;
+	private oralDiffsSyncChain: Promise<void> = Promise.resolve();
 
 	private rootNode: SectionNode | null = null;
 	private flatNodes: SectionNode[] = [];
@@ -369,6 +371,9 @@ export default class SlideFlowPlugin extends Plugin {
 			},
 			onNotify: (message, durationMs) => {
 				new Notice(message, durationMs ?? 6000);
+			},
+			onValidateOralDiffIds: async (diffIds, file) => {
+				return await this.validateOralDiffIdsDeterministically(diffIds, file.name);
 			},
 			isHubConversationRunning: async (conversationId) => {
 				const liveHub = await this.agyServer.getLiveHub();
@@ -834,6 +839,116 @@ export default class SlideFlowPlugin extends Plugin {
 		this.refreshAgySidebarViews();
 	}
 
+	private isOralDiffsTrackedForPath(notePath: string | null | undefined): boolean {
+		if (this.settings.oralDiffsEnabled === false) return false;
+		if (!notePath || notePath.toLowerCase().endsWith(".pdf")) return false;
+		return isNoteTrackedInOralDiffs(this.reviewStore.getVaultBasePath(), notePath);
+	}
+
+	private oralSectionArgForNode(node: SectionNode): string {
+		if (node.level === 0) return "__intro__";
+		return node.title || "";
+	}
+
+	/**
+	 * Serializes a non-blocking SlideFlow -> Oral Positive Diffs synchronization call
+	 * whenever Henri visually validates a slide, all diff units of a slide, an entire note,
+	 * or archives/deletes a section in Obsidian.
+	 *
+	 * Asymmetric invariant: SlideFlow visual validations ALWAYS propagate to Oral Positive Diffs;
+	 * oral `[DIFF_VALIDATIONS]` NEVER touch `_agents/unread_baselines.json`.
+	 */
+	private scheduleOralDiffsSync(notePath: string | null | undefined, sectionTitles: string[] | null): void {
+		if (this.settings.oralDiffsEnabled === false) return;
+		if (!notePath || notePath.toLowerCase().endsWith(".pdf")) return;
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		if (!vaultBase) return;
+
+		const normPath = normalizeVaultPath(notePath);
+		const uniqueSections =
+			sectionTitles === null
+				? null
+				: Array.from(new Set(sectionTitles.map((s) => (s || "").trim()).filter(Boolean)));
+		if (uniqueSections !== null && uniqueSections.length === 0) {
+			return;
+		}
+
+		const run = async () => {
+			if (!isNoteTrackedInOralDiffs(vaultBase, normPath)) {
+				return;
+			}
+			const scriptPath = ensureOralPositiveDiffsScript(this.getPluginDirAbsPath(), vaultBase);
+			const args = ["mark-read", "--note", normPath, "--ignore-missing"];
+			if (uniqueSections !== null) {
+				args.push("--exact-section");
+				for (const secTitle of uniqueSections) {
+					args.push("--section", secTitle);
+				}
+			}
+			const res = await runOralDiffsCommand(scriptPath, vaultBase, args);
+			if (res.exitCode !== 0) {
+				console.error(
+					`[SlideFlow] Oral diffs sync failed for "${normPath}":`,
+					res.stderr || res.stdout || `exit ${res.exitCode}`
+				);
+				return;
+			}
+			this.refreshAgySidebarViews();
+		};
+
+		this.oralDiffsSyncChain = this.oralDiffsSyncChain
+			.then(run, run)
+			.catch((err) => {
+				console.error("[SlideFlow] Oral diffs sync queue error:", err);
+			});
+	}
+
+	/**
+	 * Purely deterministic validation of content-anchored diff IDs extracted from `[DIFF_VALIDATIONS]`
+	 * by the Dream_Inbox Watcher (zero LLM involvement; strictly preserves SlideFlow visual baselines).
+	 */
+	private async validateOralDiffIdsDeterministically(
+		diffIds: string[],
+		sourceFileName: string
+	): Promise<{ validatedCount: number; skippedCount: number; staleCount: number }> {
+		if (this.settings.oralDiffsEnabled === false || diffIds.length === 0) {
+			return { validatedCount: 0, skippedCount: diffIds.length, staleCount: 0 };
+		}
+		const vaultBase = this.reviewStore.getVaultBasePath();
+		if (!vaultBase) {
+			return { validatedCount: 0, skippedCount: diffIds.length, staleCount: 0 };
+		}
+
+		let result = { validatedCount: 0, skippedCount: 0, staleCount: 0 };
+		const run = async () => {
+			const scriptPath = ensureOralPositiveDiffsScript(this.getPluginDirAbsPath(), vaultBase);
+			const res = await runOralDiffsCommand(scriptPath, vaultBase, [
+				"validate-ids",
+				"--ids",
+				diffIds.join(","),
+			]);
+			if (res.exitCode !== 0) {
+				throw new Error(
+					res.stderr || res.stdout || `oral_positive_diffs.py validate-ids exit ${res.exitCode}`
+				);
+			}
+			const parsed = res.stdout ? JSON.parse(res.stdout) : {};
+			const validatedCount = Array.isArray(parsed.validatedIds) ? parsed.validatedIds.length : 0;
+			const skippedCount = Array.isArray(parsed.skippedIds) ? parsed.skippedIds.length : 0;
+			const staleCount = Array.isArray(parsed.staleIds) ? parsed.staleIds.length : 0;
+			result = { validatedCount, skippedCount, staleCount };
+			this.refreshAgySidebarViews();
+			console.info(
+				`[SlideFlow] Deterministic oral diff validation (${sourceFileName}): validated=${validatedCount}, stale=${staleCount}, skipped=${skippedCount}`
+			);
+		};
+
+		const chained = this.oralDiffsSyncChain.then(run, run);
+		this.oralDiffsSyncChain = chained.then(() => undefined, () => undefined);
+		await chained;
+		return result;
+	}
+
 	public async openOralDiffsFile(): Promise<void> {
 		const targetRel = (this.settings.oralDiffsFilePath || DEFAULT_ORAL_DIFFS_REL_PATH)
 			.replace(/\\/g, "/")
@@ -1141,7 +1256,10 @@ export default class SlideFlowPlugin extends Plugin {
 		);
 
 		if (ctx.totalDirtySlides === 0 && ctx.deletedSections.length === 0) {
-			await this.baselinesStore.markEntireNoteRead(normPath);
+			const removed = await this.baselinesStore.markEntireNoteRead(normPath);
+			if (removed) {
+				this.scheduleOralDiffsSync(normPath, null);
+			}
 			return { ctx: null, autoEnable: false };
 		}
 
@@ -2610,6 +2728,12 @@ export default class SlideFlowPlugin extends Plugin {
 				);
 				if (this.activeIsPdf && markRes.purgedNote) {
 					await this.syncValidatedPdfCacheStateIfClean();
+				} else if (!this.activeIsPdf) {
+					if (markRes.purgedNote) {
+						this.scheduleOralDiffsSync(this.activeSourcePath, null);
+					} else if (slideCompleted && !node.isVirtualDeleted) {
+						this.scheduleOralDiffsSync(this.activeSourcePath, [this.oralSectionArgForNode(node)]);
+					}
 				}
 			}
 		}
@@ -2635,6 +2759,8 @@ export default class SlideFlowPlugin extends Plugin {
 				);
 				if (this.activeIsPdf && markRes.purgedNote) {
 					await this.syncValidatedPdfCacheStateIfClean();
+				} else if (!this.activeIsPdf && markRes.purgedNote) {
+					this.scheduleOralDiffsSync(this.activeSourcePath, null);
 				}
 			}
 		}
@@ -2667,6 +2793,14 @@ export default class SlideFlowPlugin extends Plugin {
 					);
 					if (this.activeIsPdf && markRes.purgedNote) {
 						await this.syncValidatedPdfCacheStateIfClean();
+					} else if (!this.activeIsPdf) {
+						if (markRes.purgedNote) {
+							this.scheduleOralDiffsSync(this.activeSourcePath, null);
+						} else {
+							this.scheduleOralDiffsSync(this.activeSourcePath, [
+								this.oralSectionArgForNode(childNode),
+							]);
+						}
 					}
 				}
 			}
@@ -2755,6 +2889,21 @@ export default class SlideFlowPlugin extends Plugin {
 		);
 		if (this.activeIsPdf && markRes.purgedNote) {
 			await this.syncValidatedPdfCacheStateIfClean();
+		} else if (!this.activeIsPdf) {
+			if (markRes.purgedNote) {
+				this.scheduleOralDiffsSync(this.activeSourcePath, null);
+			} else {
+				const oralSections: string[] = [];
+				if (shouldMarkSlide && !node.isVirtualDeleted) {
+					oralSections.push(this.oralSectionArgForNode(node));
+				}
+				for (const sChild of skippedChildrenToClear) {
+					oralSections.push(this.oralSectionArgForNode(sChild));
+				}
+				if (oralSections.length > 0) {
+					this.scheduleOralDiffsSync(this.activeSourcePath, oralSections);
+				}
+			}
 		}
 
 		const markedKeys = new Set(itemsToMark.map((i) => i.slideKey));
@@ -2871,7 +3020,8 @@ export default class SlideFlowPlugin extends Plugin {
 		const hadBaseline = this.activeSourcePath
 			? this.baselinesStore.hasUnreadBaseline(this.activeSourcePath)
 			: false;
-		if (!hadContext && !hadBaseline) {
+		const hadOral = !this.activeIsPdf && this.isOralDiffsTrackedForPath(this.activeSourcePath);
+		if (!hadContext && !hadBaseline && !hadOral) {
 			new Notice("No unread diffs in this note.");
 			return;
 		}
@@ -2880,6 +3030,8 @@ export default class SlideFlowPlugin extends Plugin {
 			await this.baselinesStore.markEntireNoteRead(this.activeSourcePath);
 			if (this.activeIsPdf) {
 				await this.syncValidatedPdfCacheStateIfClean();
+			} else {
+				this.scheduleOralDiffsSync(this.activeSourcePath, null);
 			}
 		}
 
@@ -4145,6 +4297,12 @@ export default class SlideFlowPlugin extends Plugin {
 					deletedChildItems,
 				}
 			);
+			const archivedOralSections: string[] = [
+				...candidateHeadings.map((h) => h.title),
+				...descendants.filter((d) => !d.isVirtualDeleted).map((d) => d.title),
+			];
+			this.scheduleOralDiffsSync(abstractFile.path, archivedOralSections);
+			this.scheduleOralDiffsSync(unique.relPath, null);
 
 			this.rootNode = parsed.root;
 			this.flatNodes = parsed.flatNodes;
@@ -4425,6 +4583,11 @@ export default class SlideFlowPlugin extends Plugin {
 				deletedSlideKeys,
 				deletedChildItems,
 			});
+			const deletedOralSections: string[] = [
+				...candidateHeadings.map((h) => h.title),
+				...descendants.filter((d) => !d.isVirtualDeleted).map((d) => d.title),
+			];
+			this.scheduleOralDiffsSync(abstractFile.path, deletedOralSections);
 
 			const parsed = parseMarkdownSections(deleteRes.updatedOriginalMarkdown);
 			this.rootNode = parsed.root;
