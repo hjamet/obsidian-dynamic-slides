@@ -84,15 +84,18 @@ export function hasFullDriveScope(scopeStr: string | null | undefined): boolean 
 	return tokens.includes(DREAM_INBOX_DRIVE_SCOPE);
 }
 
-async function fetchWithTimeout(
+async function fetchWithBodyTimeout<T>(
 	url: string,
 	init: RequestInit,
+	readBody: (res: Response) => Promise<T>,
 	timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS
-): Promise<Response> {
+): Promise<{ status: number; ok: boolean; body: T }> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	try {
-		return await fetch(url, { ...init, signal: controller.signal });
+		const res = await fetch(url, { ...init, signal: controller.signal });
+		const body = await readBody(res);
+		return { status: res.status, ok: res.ok, body };
 	} finally {
 		clearTimeout(timer);
 	}
@@ -321,14 +324,17 @@ export async function startDreamInboxLoopbackOAuth(
 				grant_type: "authorization_code",
 			});
 
-			const tokenRes = await fetchWithTimeout(GOOGLE_TOKEN_ENDPOINT, {
-				method: "POST",
-				headers: { "Content-Type": "application/x-www-form-urlencoded" },
-				body: tokenBody.toString(),
-			});
-			const tokenText = await tokenRes.text();
-			if (!tokenRes.ok) {
-				const msg = `Échec échange du jeton OAuth (HTTP ${tokenRes.status}) : ${tokenText.slice(0, 220)}`;
+			const { ok: tokenOk, status: tokenStatus, body: tokenText } = await fetchWithBodyTimeout(
+				GOOGLE_TOKEN_ENDPOINT,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/x-www-form-urlencoded" },
+					body: tokenBody.toString(),
+				},
+				(res) => res.text()
+			);
+			if (!tokenOk) {
+				const msg = `Échec échange du jeton OAuth (HTTP ${tokenStatus}) : ${tokenText.slice(0, 220)}`;
 				res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
 				res.end(buildOAuthResponseHtml(false, msg));
 				finishError(new DreamInboxAuthError(msg));
@@ -533,13 +539,16 @@ export class DreamInboxDriveClient {
 					refresh_token: this.config.refreshToken.trim(),
 					grant_type: "refresh_token",
 				});
-				const res = await fetchWithTimeout(GOOGLE_TOKEN_ENDPOINT, {
-					method: "POST",
-					headers: { "Content-Type": "application/x-www-form-urlencoded" },
-					body: body.toString(),
-				});
-				const text = await res.text();
-				if (!res.ok) {
+				const { ok, status, body: text } = await fetchWithBodyTimeout(
+					GOOGLE_TOKEN_ENDPOINT,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/x-www-form-urlencoded" },
+						body: body.toString(),
+					},
+					(res) => res.text()
+				);
+				if (!ok) {
 					let errCode = "";
 					try {
 						const j = JSON.parse(text);
@@ -547,14 +556,14 @@ export class DreamInboxDriveClient {
 					} catch {
 						// non-JSON
 					}
-					if (res.status === 400 || res.status === 401 || errCode === "invalid_grant") {
+					if (status === 400 || status === 401 || errCode === "invalid_grant") {
 						throw new DreamInboxAuthError(
-							`Jeton OAuth Google Drive invalide ou expiré (${errCode || `HTTP ${res.status}`}) — reconnectez Google Drive dans les réglages SlideFlow.`
+							`Jeton OAuth Google Drive invalide ou expiré (${errCode || `HTTP ${status}`}) — reconnectez Google Drive dans les réglages SlideFlow.`
 						);
 					}
 					throw new DreamInboxHttpError(
-						`Échec rafraîchissement jeton Google Drive (HTTP ${res.status})`,
-						res.status,
+						`Échec rafraîchissement jeton Google Drive (HTTP ${status})`,
+						status,
 						text
 					);
 				}
@@ -587,23 +596,33 @@ export class DreamInboxDriveClient {
 		return this.refreshInFlight;
 	}
 
-	private async driveFetch(
+	private async driveFetchWithReader<T>(
 		url: string,
-		init: RequestInit = {},
+		init: RequestInit,
+		readBody: (res: Response) => Promise<T>,
 		retryOn401: boolean = true
-	): Promise<Response> {
+	): Promise<{ status: number; ok: boolean; body: T }> {
 		const token = await this.ensureAccessToken(false);
 		const headers = new Headers(init.headers || {});
 		headers.set("Authorization", `Bearer ${token}`);
 
-		const res = await fetchWithTimeout(url, { ...init, headers });
+		const res = await fetchWithBodyTimeout(url, { ...init, headers }, readBody);
 		if (res.status === 401 && retryOn401) {
 			const freshToken = await this.ensureAccessToken(true);
 			const retryHeaders = new Headers(init.headers || {});
 			retryHeaders.set("Authorization", `Bearer ${freshToken}`);
-			return fetchWithTimeout(url, { ...init, headers: retryHeaders });
+			return fetchWithBodyTimeout(url, { ...init, headers: retryHeaders }, readBody);
 		}
 		return res;
+	}
+
+	private async driveFetchText(
+		url: string,
+		init: RequestInit = {},
+		retryOn401: boolean = true
+	): Promise<{ status: number; ok: boolean; text: string }> {
+		const res = await this.driveFetchWithReader(url, init, (r) => r.text(), retryOn401);
+		return { status: res.status, ok: res.ok, text: res.body };
 	}
 
 	public async resolveFolderId(forceRefresh: boolean = false): Promise<string> {
@@ -629,19 +648,18 @@ export class DreamInboxDriveClient {
 			includeItemsFromAllDrives: "true",
 		});
 
-		const res = await this.driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+		const { ok, status, text } = await this.driveFetchText(`${DRIVE_API_BASE}/files?${params.toString()}`, {
 			method: "GET",
 		});
-		const text = await res.text();
-		if (!res.ok) {
-			if (res.status === 401 || res.status === 403) {
+		if (!ok) {
+			if (status === 401 || status === 403) {
 				throw new DreamInboxAuthError(
-					`Accès Google Drive refusé (HTTP ${res.status}) : vérifiez l'autorisation OAuth.`
+					`Accès Google Drive refusé (HTTP ${status}) : vérifiez l'autorisation OAuth.`
 				);
 			}
 			throw new DreamInboxHttpError(
-				`Erreur recherche dossier ${folderName} (HTTP ${res.status})`,
-				res.status,
+				`Erreur recherche dossier ${folderName} (HTTP ${status})`,
+				status,
 				text
 			);
 		}
@@ -669,11 +687,10 @@ export class DreamInboxDriveClient {
 			includeItemsFromAllDrives: "true",
 		});
 
-		const res = await this.driveFetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+		const { ok, status, text } = await this.driveFetchText(`${DRIVE_API_BASE}/files?${params.toString()}`, {
 			method: "GET",
 		});
-		const text = await res.text();
-		if (res.status === 404 && !this.config.folderId?.trim()) {
+		if (status === 404 && !this.config.folderId?.trim()) {
 			// Folder ID cache went stale — clear and re-resolve once
 			this.resolvedFolderId = null;
 			const freshFolderId = await this.resolveFolderId(true);
@@ -685,34 +702,33 @@ export class DreamInboxDriveClient {
 				supportsAllDrives: "true",
 				includeItemsFromAllDrives: "true",
 			});
-			const retryRes = await this.driveFetch(
+			const retryRes = await this.driveFetchText(
 				`${DRIVE_API_BASE}/files?${retryParams.toString()}`,
 				{ method: "GET" }
 			);
-			const retryText = await retryRes.text();
 			if (!retryRes.ok) {
 				throw new DreamInboxHttpError(
 					`Erreur listing Dream_Inbox (HTTP ${retryRes.status})`,
 					retryRes.status,
-					retryText
+					retryRes.text
 				);
 			}
-			const retryData = JSON.parse(retryText);
+			const retryData = JSON.parse(retryRes.text);
 			return {
 				folderId: freshFolderId,
 				files: Array.isArray(retryData?.files) ? retryData.files : [],
 			};
 		}
 
-		if (!res.ok) {
-			if (res.status === 401) {
+		if (!ok) {
+			if (status === 401) {
 				throw new DreamInboxAuthError(
 					"Session OAuth Google Drive expirée (HTTP 401) — reconnectez Google Drive."
 				);
 			}
 			throw new DreamInboxHttpError(
-				`Erreur listing Dream_Inbox (HTTP ${res.status})`,
-				res.status,
+				`Erreur listing Dream_Inbox (HTTP ${status})`,
+				status,
 				text
 			);
 		}
@@ -728,36 +744,35 @@ export class DreamInboxDriveClient {
 		const id = encodeURIComponent(file.id);
 
 		if (file.mimeType === GOOGLE_DOC_MIME) {
-			const res = await this.driveFetch(
+			const { ok, status, text } = await this.driveFetchText(
 				`${DRIVE_API_BASE}/files/${id}/export?mimeType=text%2Fplain`,
 				{ method: "GET" }
 			);
-			const text = await res.text();
-			if (!res.ok) {
+			if (!ok) {
 				throw new DreamInboxHttpError(
-					`Échec export texte Google Doc « ${file.name} » (HTTP ${res.status})`,
-					res.status,
+					`Échec export texte Google Doc « ${file.name} » (HTTP ${status})`,
+					status,
 					text
 				);
 			}
 			return text.replace(/^\uFEFF/, "").trim();
 		}
 
-		const res = await this.driveFetch(
+		const mediaRes = await this.driveFetchWithReader<ArrayBuffer | string>(
 			`${DRIVE_API_BASE}/files/${id}?alt=media&supportsAllDrives=true`,
-			{ method: "GET" }
+			{ method: "GET" },
+			async (r) => (r.ok ? await r.arrayBuffer() : await r.text())
 		);
-		if (!res.ok) {
-			const errText = await res.text();
+		if (!mediaRes.ok) {
+			const errText = typeof mediaRes.body === "string" ? mediaRes.body : "";
 			throw new DreamInboxHttpError(
-				`Échec téléchargement « ${file.name} » (HTTP ${res.status})`,
-				res.status,
+				`Échec téléchargement « ${file.name} » (HTTP ${mediaRes.status})`,
+				mediaRes.status,
 				errText
 			);
 		}
 
-		const arrayBuf = await res.arrayBuffer();
-		const buf = Buffer.from(arrayBuf);
+		const buf = Buffer.from(mediaRes.body as ArrayBuffer);
 		const isDocx =
 			file.mimeType === DOCX_MIME ||
 			/\.docx$/i.test(file.name) ||
@@ -775,7 +790,7 @@ export class DreamInboxDriveClient {
 	 */
 	public async trashFile(fileId: string): Promise<void> {
 		const id = encodeURIComponent(fileId);
-		const res = await this.driveFetch(
+		const { ok, status, text } = await this.driveFetchText(
 			`${DRIVE_API_BASE}/files/${id}?supportsAllDrives=true&fields=id,trashed`,
 			{
 				method: "PATCH",
@@ -783,16 +798,15 @@ export class DreamInboxDriveClient {
 				body: JSON.stringify({ trashed: true }),
 			}
 		);
-		const text = await res.text();
-		if (!res.ok) {
-			if (res.status === 401 || res.status === 403) {
+		if (!ok) {
+			if (status === 401 || status === 403) {
 				throw new DreamInboxAuthError(
-					`Impossible de mettre le fichier à la corbeille Drive (HTTP ${res.status}) : vérifiez le scope complet drive.`
+					`Impossible de mettre le fichier à la corbeille Drive (HTTP ${status}) : vérifiez le scope complet drive.`
 				);
 			}
 			throw new DreamInboxHttpError(
-				`Échec mise à la corbeille Google Drive pour ${fileId} (HTTP ${res.status})`,
-				res.status,
+				`Échec mise à la corbeille Google Drive pour ${fileId} (HTTP ${status})`,
+				status,
 				text
 			);
 		}

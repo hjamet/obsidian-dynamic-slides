@@ -517,6 +517,7 @@ export class DreamInboxWatcher {
 	private inFlightFileIds: Set<string> = new Set();
 	private pendingStability: Map<string, FileStabilityProbe> = new Map();
 	private consecutiveErrors: number = 0;
+	private fatalAuthError: boolean = false;
 	private disposed: boolean = false;
 	private onlineHandler: (() => void) | null = null;
 
@@ -539,7 +540,7 @@ export class DreamInboxWatcher {
 		if (typeof window !== "undefined") {
 			this.onlineHandler = () => {
 				if (this.disposed) return;
-				if (this.status === "active" || (this.status === "error" && this.consecutiveErrors > 0)) {
+				if (this.status === "active" || (this.status === "error" && !this.fatalAuthError)) {
 					void this.pollNow();
 				}
 			};
@@ -681,6 +682,7 @@ export class DreamInboxWatcher {
 			return;
 		}
 		this.consecutiveErrors = 0;
+		this.fatalAuthError = false;
 		this.lastError = null;
 		this.status = "active";
 		this.statusDetail = "Actif — veille Dream_Inbox";
@@ -709,6 +711,7 @@ export class DreamInboxWatcher {
 			return;
 		}
 		this.consecutiveErrors = 0;
+		this.fatalAuthError = false;
 		this.lastError = null;
 		this.status = "active";
 		this.statusDetail = "Actif — veille Dream_Inbox";
@@ -736,6 +739,7 @@ export class DreamInboxWatcher {
 		this.pendingStability.clear();
 		this.driveClient.resetCache();
 		this.consecutiveErrors = 0;
+		this.fatalAuthError = false;
 		this.lastError = null;
 		this.start();
 	}
@@ -983,7 +987,12 @@ export class DreamInboxWatcher {
 			const { folderId, files } = await this.driveClient.listInboxFiles();
 			this.lastPollAt = new Date().toISOString();
 			this.consecutiveErrors = 0;
+			this.fatalAuthError = false;
 			this.lastError = null;
+			// Immediately recover from transient network error before inspecting files (which may be empty/stabilizing)
+			if (!this.disposed && this.status === "error") {
+				this.status = "active";
+			}
 
 			if (folderId && folderId !== (cfg.folderId || "").trim()) {
 				this.callbacks.onFolderIdResolved?.(folderId);
@@ -1014,7 +1023,7 @@ export class DreamInboxWatcher {
 				await this.ensureOrchestratorForPendingQueue(newlyEnqueued);
 			}
 
-			if (!this.disposed && (this.status === "processing" || this.status === "active" || files.length === 0)) {
+			if (!this.disposed && this.status !== "stopped" && this.status !== "paused") {
 				if (prevStatus === "paused") {
 					this.status = "paused";
 					this.statusDetail = "En pause";
@@ -1047,6 +1056,7 @@ export class DreamInboxWatcher {
 
 			if (err instanceof DreamInboxAuthError || err?.fatalAuth === true) {
 				this.consecutiveErrors = 0;
+				this.fatalAuthError = true;
 				this.status = "error";
 				this.statusDetail = "Autorisation Google Drive requise";
 				this.clearTimer();
@@ -1063,7 +1073,7 @@ export class DreamInboxWatcher {
 			this.emit();
 		} finally {
 			this.pollInProgress = false;
-			if (!this.disposed && (this.status === "active" || (this.status === "error" && this.consecutiveErrors > 0))) {
+			if (!this.disposed && (this.status === "active" || (this.status === "error" && !this.fatalAuthError))) {
 				this.scheduleNextPoll();
 			}
 		}
