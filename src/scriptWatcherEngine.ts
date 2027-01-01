@@ -48,8 +48,21 @@ import {
 	ObsidianSyncGateStatus,
 } from "./obsidianSyncGate";
 import { DREAM_INBOX_ORCHESTRATOR_MODEL } from "./dreamInboxQueue";
+import { sanitizeHostSlug } from "./activeJobsTracker";
 
 export const SCRIPT_WATCHERS_FILE_PATH = "_agents/slideflow_watchers.json";
+export const HOST_HEARTBEATS_PREFIX = "slideflow_heartbeats.";
+
+export function getHostHeartbeatsFilePath(hostname: string = os.hostname()): string {
+	return `_agents/${HOST_HEARTBEATS_PREFIX}${sanitizeHostSlug(hostname)}.json`;
+}
+
+interface HostHeartbeatsPayload {
+	version: number;
+	host: string;
+	updatedAt: string;
+	runs: Record<string, { runId: string; heartbeatAt: string }>;
+}
 export const DEFAULT_SCRIPT_WATCHER_POLL_MIN = 15;
 export const MIN_SCRIPT_WATCHER_INTERVAL_MIN = 1;
 export const MAX_SCRIPT_WATCHER_INTERVAL_MIN = 1440;
@@ -1570,6 +1583,7 @@ export class ScriptWatcherEngine {
 	private lastRegistryMtimeMs: number = 0;
 
 	private pollTimer: ReturnType<typeof setTimeout> | null = null;
+	private postSyncStaggerTimer: ReturnType<typeof setTimeout> | null = null;
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 	private unsubSyncGate: (() => void) | null = null;
 	private listeners: Set<(snap: ScriptWatcherEngineSnapshot) => void> = new Set();
@@ -1650,6 +1664,38 @@ export class ScriptWatcherEngine {
 		if (!norm || !runId) return;
 		this.ownedRuns.set(norm, runId);
 		this.ensureHeartbeatRunning();
+		void this.refreshOwnedHeartbeats();
+	}
+
+	/**
+	 * Schedules a post-Sync / startup check after a deterministic per-host stagger (`computeHostStaggerMs`),
+	 * preventing two awake PCs from evaluating and claiming the same watcher on the exact same second
+	 * right after Obsidian Sync finishes downloading a registry update.
+	 */
+	private schedulePostSyncCheck(): void {
+		if (this.postSyncStaggerTimer !== null || this.cycleRunning) return;
+		if (!this.started || this.paused) return;
+		const staggerMs = computeHostStaggerMs(this.hostName);
+		if (staggerMs <= 0) {
+			void this.checkAllNow(false);
+			return;
+		}
+		this.status = "active";
+		this.statusDetail = `Sync prêt — décalage multi-PC (${Math.round(staggerMs / 1000)} s)…`;
+		this.nextCheckAt = new Date(Date.now() + staggerMs).toISOString();
+		this.emit();
+		this.postSyncStaggerTimer = setTimeout(() => {
+			this.postSyncStaggerTimer = null;
+			if (!this.started || this.paused || this.cycleRunning) return;
+			void this.checkAllNow(false);
+		}, staggerMs);
+	}
+
+	private clearPostSyncStaggerTimer(): void {
+		if (this.postSyncStaggerTimer !== null) {
+			clearTimeout(this.postSyncStaggerTimer);
+			this.postSyncStaggerTimer = null;
+		}
 	}
 
 	public start(): void {
@@ -1667,7 +1713,7 @@ export class ScriptWatcherEngine {
 				if (gateStatus.canRun && this.pendingCheckAfterSync) {
 					this.pendingCheckAfterSync = false;
 					if (this.hasAnyDueWatcherOrRegistryChanged()) {
-						void this.checkAllNow(false);
+						this.schedulePostSyncCheck();
 					} else {
 						this.status = "active";
 						this.statusDetail = `Actif (${this.cachedWatchers.filter((w) => w.enabled).length} watcher${this.cachedWatchers.filter((w) => w.enabled).length > 1 ? "s" : ""})`;
@@ -1678,11 +1724,12 @@ export class ScriptWatcherEngine {
 				}
 				if (gateStatus.canRun && !this.cycleRunning && this.hasRegistryFileChangedOnDisk()) {
 					// Obsidian Sync just downloaded a remote registry update (e.g. cross-PC task or new script):
-					// run immediately for newly added/updated watchers without re-running unchanged ones!
-					void this.checkAllNow(false);
+					// apply deterministic per-host stagger before checking so two awake PCs never race at t=0.
+					this.schedulePostSyncCheck();
 					return;
 				}
 				if (!gateStatus.canRun && this.status === "active") {
+					this.clearPostSyncStaggerTimer();
 					this.status = "waiting_sync";
 					this.statusDetail = gateStatus.detail;
 				}
@@ -1709,10 +1756,7 @@ export class ScriptWatcherEngine {
 			}
 			const gate = this.syncGate.getStatus();
 			if (gate.canRun) {
-				this.status = "active";
-				this.statusDetail = "Actif — vérification initiale…";
-				this.emit();
-				void this.checkAllNow(false);
+				this.schedulePostSyncCheck();
 			} else {
 				this.pendingCheckAfterSync = true;
 				this.status = "waiting_sync";
@@ -1825,6 +1869,7 @@ export class ScriptWatcherEngine {
 	public async checkAllNow(manual: boolean = true): Promise<void> {
 		if (this.cycleRunning) return;
 		if (!manual && (!this.started || this.paused)) return;
+		this.clearPostSyncStaggerTimer();
 
 		const gate = this.syncGate.getStatus();
 		if (!gate.canRun) {
@@ -2075,6 +2120,7 @@ export class ScriptWatcherEngine {
 		const norm = normalizeWatcherKey(watcherKey);
 		if (this.ownedRuns.get(norm) === runId) {
 			this.ownedRuns.delete(norm);
+			void this.writeLocalHeartbeatsFile();
 		}
 		if (this.ownedRuns.size === 0) {
 			this.stopHeartbeat();
@@ -2441,8 +2487,23 @@ export class ScriptWatcherEngine {
 			return false;
 		}
 
-		// Remote PC owns the lock: rely on the 90s heartbeat lease (6 min TTL)
-		const hbTs = Date.parse(run.heartbeatAt || run.startedAt || "");
+		// Remote PC owns the lock: rely on the 90s heartbeat lease (6 min TTL),
+		// checking both the decoupled per-host heartbeat file and the claim-time heartbeatAt
+		// (backward-compatible with peers not yet upgraded to v2.37.0).
+		let hbTs = Date.parse(run.heartbeatAt || run.startedAt || "");
+		const remoteHbPath = getHostHeartbeatsFilePath(run.host);
+		try {
+			const remoteHb = await readVaultJsonAtomic<HostHeartbeatsPayload>(this.app, remoteHbPath);
+			const remoteEntry = remoteHb?.data?.runs?.[entry.key];
+			if (remoteEntry && remoteEntry.runId === run.runId && remoteEntry.heartbeatAt) {
+				const parsedRemoteTs = Date.parse(remoteEntry.heartbeatAt);
+				if (!Number.isNaN(parsedRemoteTs) && (Number.isNaN(hbTs) || parsedRemoteTs > hbTs)) {
+					hbTs = parsedRemoteTs;
+				}
+			}
+		} catch {
+			// Remote heartbeat file absent or mid-sync: rely on run.heartbeatAt fallback
+		}
 		const ageMs = Number.isNaN(hbTs) ? CROSS_PC_LEASE_TTL_MS + 1 : Date.now() - hbTs;
 		if (ageMs < CROSS_PC_LEASE_TTL_MS) {
 			return true;
@@ -2618,6 +2679,7 @@ export class ScriptWatcherEngine {
 	}
 
 	private clearPollTimer(): void {
+		this.clearPostSyncStaggerTimer();
 		if (this.pollTimer !== null) {
 			clearTimeout(this.pollTimer);
 			this.pollTimer = null;
@@ -2642,26 +2704,36 @@ export class ScriptWatcherEngine {
 		}
 	}
 
+	/**
+	 * Persists ONLY this host's active run heartbeats to `_agents/slideflow_heartbeats.<host>.json`,
+	 * keeping routine 90s heartbeats completely off `_agents/slideflow_watchers.json` (zero cross-PC LWW).
+	 */
+	private async writeLocalHeartbeatsFile(): Promise<void> {
+		const nowIso = new Date().toISOString();
+		const runs: Record<string, { runId: string; heartbeatAt: string }> = {};
+		for (const [key, runId] of this.ownedRuns.entries()) {
+			runs[key] = { runId, heartbeatAt: nowIso };
+		}
+		const payload: HostHeartbeatsPayload = {
+			version: 1,
+			host: this.hostName,
+			updatedAt: nowIso,
+			runs,
+		};
+		try {
+			await writeVaultTextAtomic(
+				this.app,
+				getHostHeartbeatsFilePath(this.hostName),
+				JSON.stringify(payload, null, 2) + "\n"
+			);
+		} catch (err) {
+			console.warn("[SlideFlow ScriptWatcherEngine] Host heartbeat write failed:", err);
+		}
+	}
+
 	private async refreshOwnedHeartbeats(): Promise<void> {
 		if (this.ownedRuns.size === 0) return;
-		const nowIso = new Date().toISOString();
-		try {
-			await this.mutateStore((store) => {
-				let touched = false;
-				for (const [key, runId] of this.ownedRuns.entries()) {
-					const w = store.watchers[key];
-					if (!w || !w.activeRun || w.activeRun.runId !== runId) {
-						this.ownedRuns.delete(key);
-						continue;
-					}
-					w.activeRun.heartbeatAt = nowIso;
-					touched = true;
-				}
-				return touched;
-			});
-		} catch (err) {
-			console.warn("[SlideFlow ScriptWatcherEngine] Heartbeat refresh failed:", err);
-		}
+		await this.writeLocalHeartbeatsFile();
 	}
 
 	private emit(): void {

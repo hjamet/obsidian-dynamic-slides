@@ -11,6 +11,7 @@
 
 import { App, TFile } from "obsidian";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { GENERAL_NOTE_PATH } from "./reviewStore";
 import { isPidAlive } from "./dreamInboxQueue";
@@ -24,14 +25,34 @@ import {
 export { isPidAlive };
 
 export const ACTIVE_JOBS_FILE_PATH = "_agents/slideflow_active_jobs.json";
+export const ACTIVE_JOBS_HOST_PREFIX = "slideflow_active_jobs.";
 export const JOBS_BLOCK_START = "<!-- SLIDEFLOW_AGY_JOBS_START -->";
 export const JOBS_BLOCK_END = "<!-- SLIDEFLOW_AGY_JOBS_END -->";
+
+export function sanitizeHostSlug(hostname: string = os.hostname()): string {
+	return (
+		(hostname || "host")
+			.trim()
+			.toLowerCase()
+			.replace(/[^a-z0-9_-]+/g, "_")
+			.replace(/^_+|_+$/g, "") || "host"
+	);
+}
+
+export function getHostActiveJobsFilePath(hostname: string = os.hostname()): string {
+	return `_agents/${ACTIVE_JOBS_HOST_PREFIX}${sanitizeHostSlug(hostname)}.json`;
+}
+
+export function getHostActiveJobsLockName(hostname: string = os.hostname()): string {
+	return `slideflow_active_jobs_${sanitizeHostSlug(hostname)}.lock`;
+}
 
 const FINISHED_RETENTION_MS = 24 * 60 * 60 * 1000; // keep completed/error history for 24h
 const MAX_FINISHED_JOBS = 5; // cap non-retryable history at 5 most recent entries
 
 export interface SlideFlowCliJob {
 	id: string;
+	host?: string;
 	pid: number | null;
 	cli: string;
 	model: string;
@@ -121,7 +142,8 @@ export function formatJobNotesLabel(notes: string[], dashboardPath: string = "ðŸ
 export function pruneAndHealJobs(
 	jobs: SlideFlowCliJob[],
 	nowMs: number = Date.now(),
-	protectedBatchIds?: Set<string>
+	protectedBatchIds?: Set<string>,
+	currentHost?: string
 ): {
 	jobs: SlideFlowCliJob[];
 	changed: boolean;
@@ -130,10 +152,13 @@ export function pruneAndHealJobs(
 	const running: SlideFlowCliJob[] = [];
 	const protectedErrors: SlideFlowCliJob[] = [];
 	const finishedCandidates: SlideFlowCliJob[] = [];
+	const normCurrentHost = (currentHost || "").trim().toLowerCase();
 
 	for (const job of jobs) {
 		const copy: SlideFlowCliJob = { ...job };
-		if (copy.status === "running" && copy.backendMode !== "hub") {
+		const jobHostNorm = (copy.host || "").trim().toLowerCase();
+		const isLocalHostJob = !normCurrentHost || !jobHostNorm || jobHostNorm === normCurrentHost;
+		if (isLocalHostJob && copy.status === "running" && copy.backendMode !== "hub") {
 			if (copy.pid && !isPidAlive(copy.pid)) {
 				// Fail-Fast: CLI child PID vanished without receiving exit code 0 confirmation
 				copy.status = "error";
@@ -185,14 +210,33 @@ export function pruneAndHealJobs(
 export class ActiveJobsTracker {
 	private app: App;
 	private pluginDirRelative: string;
+	private hostName: string;
+	private hostJobsFilePath: string;
+	private hostLockName: string;
 	private writeChain: Promise<void> = Promise.resolve();
 	private cachedJobs: SlideFlowCliJob[] = [];
 	private listeners: Set<(jobs: SlideFlowCliJob[]) => void> = new Set();
 	private protectedIdsProvider: (() => Set<string>) | null = null;
 
-	constructor(app: App, pluginDirRelative: string) {
+	constructor(app: App, pluginDirRelative: string, hostName: string = os.hostname()) {
 		this.app = app;
 		this.pluginDirRelative = pluginDirRelative;
+		this.hostName = hostName;
+		this.hostJobsFilePath = getHostActiveJobsFilePath(hostName);
+		this.hostLockName = getHostActiveJobsLockName(hostName) || ACTIVE_JOBS_LOCK_NAME;
+	}
+
+	public getHostName(): string {
+		return this.hostName;
+	}
+
+	public getHostJobsFilePath(): string {
+		return this.hostJobsFilePath;
+	}
+
+	public isOwnedByCurrentHost(job: SlideFlowCliJob): boolean {
+		const jh = (job.host || "").trim().toLowerCase();
+		return !jh || jh === this.hostName.trim().toLowerCase();
 	}
 
 	public setProtectedBatchIdsProvider(provider: () => Set<string>): void {
@@ -279,21 +323,97 @@ export class ActiveJobsTracker {
 	}
 
 	/**
-	 * Reads the jobs list straight from disk. Returns `[]` ONLY when the file does not exist:
-	 * an unreadable/invalid file throws (Fail-Fast) instead of being silently overwritten by `[]`.
+	 * Reads THIS host's jobs list straight from disk (`_agents/slideflow_active_jobs.<host>.json`),
+	 * eliminating cross-PC Last-Write-Wins conflicts over Obsidian Sync. On first boot after upgrading
+	 * from legacy monolithic `_agents/slideflow_active_jobs.json`, imports only jobs belonging to
+	 * this host (or untagged legacy entries) without mutating the legacy file.
 	 */
 	private async loadJobsRaw(): Promise<SlideFlowCliJob[]> {
-		const res = await readVaultJsonAtomic<ActiveJobsPayload>(this.app, ACTIVE_JOBS_FILE_PATH);
-		if (!res) return [];
-		if (!res.data || !Array.isArray(res.data.jobs)) {
-			throw new Error(`Format invalide dans ${ACTIVE_JOBS_FILE_PATH}: tableau { jobs } attendu.`);
+		const res = await readVaultJsonAtomic<ActiveJobsPayload>(this.app, this.hostJobsFilePath);
+		if (res) {
+			if (!res.data || !Array.isArray(res.data.jobs)) {
+				throw new Error(`Format invalide dans ${this.hostJobsFilePath}: tableau { jobs } attendu.`);
+			}
+			return res.data.jobs.map((j) => ({ ...j, host: j.host || this.hostName }));
 		}
-		return res.data.jobs;
+		const legacy = await readVaultJsonAtomic<ActiveJobsPayload>(this.app, ACTIVE_JOBS_FILE_PATH);
+		if (!legacy || !legacy.data || !Array.isArray(legacy.data.jobs)) {
+			return [];
+		}
+		return legacy.data.jobs
+			.filter((j) => this.isOwnedByCurrentHost(j))
+			.map((j) => ({ ...j, host: j.host || this.hostName }));
 	}
 
 	private async saveJobsRaw(jobs: SlideFlowCliJob[]): Promise<void> {
-		const payload: ActiveJobsPayload = { version: 2, jobs };
-		await writeVaultTextAtomic(this.app, ACTIVE_JOBS_FILE_PATH, JSON.stringify(payload, null, 2));
+		const stamped = jobs.map((j) => ({ ...j, host: j.host || this.hostName }));
+		const payload: ActiveJobsPayload = { version: 2, jobs: stamped };
+		await writeVaultTextAtomic(this.app, this.hostJobsFilePath, JSON.stringify(payload, null, 2));
+	}
+
+	/**
+	 * Read-only merge of remote hosts' per-host job files (`_agents/slideflow_active_jobs.<other>.json`)
+	 * for AGY Sidebar visibility. Never mutates or heals remote hosts' files.
+	 */
+	private async loadRemoteJobsReadOnly(nowMs: number = Date.now()): Promise<SlideFlowCliJob[]> {
+		const agentsDirAbs = resolveVaultAbsPath(this.app, "_agents");
+		if (!agentsDirAbs || !fs.existsSync(agentsDirAbs)) {
+			return [];
+		}
+		const selfBase = path.basename(this.hostJobsFilePath).toLowerCase();
+		const remoteJobs: SlideFlowCliJob[] = [];
+		let entries: string[] = [];
+		try {
+			entries = await fs.promises.readdir(agentsDirAbs);
+		} catch {
+			return [];
+		}
+		for (const name of entries) {
+			const lower = name.toLowerCase();
+			if (
+				!lower.startsWith(ACTIVE_JOBS_HOST_PREFIX) ||
+				!lower.endsWith(".json") ||
+				lower === selfBase
+			) {
+				continue;
+			}
+			const relPath = `_agents/${name}`;
+			try {
+				const res = await readVaultJsonAtomic<ActiveJobsPayload>(this.app, relPath);
+				if (!res?.data || !Array.isArray(res.data.jobs)) continue;
+				const fallbackHost = name.slice(ACTIVE_JOBS_HOST_PREFIX.length, -".json".length);
+				for (const job of res.data.jobs) {
+					if (!job || !job.id) continue;
+					const ts = Date.parse(job.finishedAt || job.startedAt || "");
+					if (!Number.isNaN(ts) && nowMs - ts > FINISHED_RETENTION_MS) continue;
+					remoteJobs.push({ ...job, host: job.host || fallbackHost });
+				}
+			} catch {
+				// Remote host file may be mid-sync; ignore read-only display errors
+			}
+		}
+		return remoteJobs;
+	}
+
+	private async emitWithRemoteMerge(localJobs: SlideFlowCliJob[]): Promise<SlideFlowCliJob[]> {
+		const remoteJobs = await this.loadRemoteJobsReadOnly();
+		const seenIds = new Set(localJobs.map((j) => j.id));
+		const merged: SlideFlowCliJob[] = [...localJobs];
+		for (const rj of remoteJobs) {
+			if (!seenIds.has(rj.id)) {
+				seenIds.add(rj.id);
+				merged.push(rj);
+			}
+		}
+		merged.sort((a, b) => {
+			if (a.status === "running" && b.status !== "running") return -1;
+			if (b.status === "running" && a.status !== "running") return 1;
+			const ta = Date.parse(a.finishedAt || a.startedAt || "") || 0;
+			const tb = Date.parse(b.finishedAt || b.startedAt || "") || 0;
+			return tb - ta;
+		});
+		this.emit(merged);
+		return merged;
 	}
 
 	public async orderNotesForJob(
@@ -341,11 +461,11 @@ export class ActiveJobsTracker {
 		return sorted.map((e) => e.label);
 	}
 
-	/** Serializes in-process (`writeChain`) AND inter-process (`slideflow_active_jobs.lock`). */
+	/** Serializes in-process (`writeChain`) AND inter-process (`slideflow_active_jobs_<host>.lock`). */
 	private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-		const useOsLock = resolveVaultAbsPath(this.app, ACTIVE_JOBS_FILE_PATH) !== null;
+		const useOsLock = resolveVaultAbsPath(this.app, this.hostJobsFilePath) !== null;
 		const locked = () =>
-			withCrossProcessFileLockAsync(ACTIVE_JOBS_LOCK_NAME, fn, { enabled: useOsLock }).catch((err) => {
+			withCrossProcessFileLockAsync(this.hostLockName, fn, { enabled: useOsLock }).catch((err) => {
 				console.error("[SlideFlow ActiveJobsTracker] Transaction failed:", err);
 				throw err;
 			});
@@ -366,11 +486,11 @@ export class ActiveJobsTracker {
 	public registerJob(job: SlideFlowCliJob): Promise<void> {
 		return this.enqueue(async () => {
 			const raw = await this.loadJobsRaw();
-			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds());
+			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds(), this.hostName);
 			const filtered = jobs.filter((j) => j.id !== job.id);
-			filtered.unshift(job);
+			filtered.unshift({ ...job, host: job.host || this.hostName });
 			await this.saveJobsRaw(filtered);
-			this.emit(filtered);
+			await this.emitWithRemoteMerge(filtered);
 		});
 	}
 
@@ -385,7 +505,7 @@ export class ActiveJobsTracker {
 		persistToDisk: boolean = true
 	): Promise<void> {
 		if (!persistToDisk) {
-			const target = this.cachedJobs.find((j) => j.id === jobId);
+			const target = this.cachedJobs.find((j) => j.id === jobId && this.isOwnedByCurrentHost(j));
 			if (target) {
 				Object.assign(target, patch);
 				this.emit(this.cachedJobs);
@@ -394,12 +514,12 @@ export class ActiveJobsTracker {
 		}
 		return this.enqueue(async () => {
 			const raw = await this.loadJobsRaw();
-			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds());
+			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds(), this.hostName);
 			const target = jobs.find((j) => j.id === jobId);
 			if (target) {
 				Object.assign(target, patch);
 				await this.saveJobsRaw(jobs);
-				this.emit(jobs);
+				await this.emitWithRemoteMerge(jobs);
 			}
 		});
 	}
@@ -412,7 +532,7 @@ export class ActiveJobsTracker {
 	): Promise<void> {
 		return this.enqueue(async () => {
 			const raw = await this.loadJobsRaw();
-			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds());
+			const { jobs } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds(), this.hostName);
 			const target = jobs.find((j) => j.id === jobId);
 			if (target) {
 				target.status = exitCode === 0 ? "done" : "error";
@@ -424,9 +544,9 @@ export class ActiveJobsTracker {
 					Object.assign(target, extraPatch);
 				}
 			}
-			const cleaned = pruneAndHealJobs(jobs, Date.now(), this.getProtectedBatchIds()).jobs;
+			const cleaned = pruneAndHealJobs(jobs, Date.now(), this.getProtectedBatchIds(), this.hostName).jobs;
 			await this.saveJobsRaw(cleaned);
-			this.emit(cleaned);
+			await this.emitWithRemoteMerge(cleaned);
 		});
 	}
 
@@ -437,19 +557,18 @@ export class ActiveJobsTracker {
 			if (filtered.length !== raw.length) {
 				await this.saveJobsRaw(filtered);
 			}
-			this.emit(filtered);
+			await this.emitWithRemoteMerge(filtered);
 		});
 	}
 
 	public refreshAndSync(): Promise<SlideFlowCliJob[]> {
 		return this.enqueue(async () => {
 			const raw = await this.loadJobsRaw();
-			const { jobs, changed } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds());
+			const { jobs, changed } = pruneAndHealJobs(raw, Date.now(), this.getProtectedBatchIds(), this.hostName);
 			if (changed) {
 				await this.saveJobsRaw(jobs);
 			}
-			this.emit(jobs);
-			return jobs;
+			return await this.emitWithRemoteMerge(jobs);
 		});
 	}
 }

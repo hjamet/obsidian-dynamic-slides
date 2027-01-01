@@ -297,6 +297,8 @@ export default class SlideFlowPlugin extends Plugin {
 	private quotaTracker!: QuotaTracker;
 	private knownRunningJobIds: Set<string> = new Set();
 	private unsubJobsForQuotas: (() => void) | null = null;
+	private pendingReconcileAfterSync: boolean = false;
+	private unsubSyncGateForReconcile: (() => void) | null = null;
 	private oralDiffsSyncChain: Promise<void> = Promise.resolve();
 
 	private rootNode: SectionNode | null = null;
@@ -589,6 +591,16 @@ export default class SlideFlowPlugin extends Plugin {
 			void this.pdfSlideCache.reloadIndex().catch((err) => {
 				console.warn("[SlideFlow] PDF cache index preload failed:", err);
 			});
+			this.unsubSyncGateForReconcile = this.obsidianSyncGate.subscribe((gate) => {
+				if (!gate.canRun || !this.pendingReconcileAfterSync || this.unloaded) return;
+				this.pendingReconcileAfterSync = false;
+				void this.activeJobsTracker
+					.refreshAndSync()
+					.then(() => this.reconcileOrphanWipBatches())
+					.then(() => this.activeJobsTracker.refreshAndSync())
+					.then(() => this.refreshAgySidebarViews())
+					.catch((err) => console.error("[SlideFlow] Post-Sync reconcile failed:", err));
+			});
 			void this.reviewStore
 				.loadFromDisk()
 				.then(() => this.activeJobsTracker.stripLegacyDashboardBlock())
@@ -804,6 +816,10 @@ export default class SlideFlowPlugin extends Plugin {
 		this.nordPassKeepAlive?.dispose();
 		this.obsidianSyncGate?.dispose();
 		this.agyServer?.stop();
+		if (this.unsubSyncGateForReconcile) {
+			this.unsubSyncGateForReconcile();
+			this.unsubSyncGateForReconcile = null;
+		}
 		if (this.unsubJobsForQuotas) {
 			this.unsubJobsForQuotas();
 			this.unsubJobsForQuotas = null;
@@ -2285,6 +2301,14 @@ export default class SlideFlowPlugin extends Plugin {
 	 * that batch's comments into the visible queue with a `failed` badge!
 	 */
 	private async reconcileOrphanWipBatches(): Promise<number> {
+		// Multi-PC Sync gate (v2.37.0): NEVER reconcile or touch synced watcher/job state
+		// before Obsidian Sync has finished downloading updates from other awake PCs.
+		if (!this.obsidianSyncGate.getStatus().canRun) {
+			this.pendingReconcileAfterSync = true;
+			return 0;
+		}
+		this.pendingReconcileAfterSync = false;
+
 		const batches = this.reviewStore.getWipBatches();
 		const trackedJobs = this.activeJobsTracker.getCachedJobs();
 		const jobsById = new Map(trackedJobs.map((j) => [j.id, j]));
@@ -2300,6 +2324,9 @@ export default class SlideFlowPlugin extends Plugin {
 			}
 
 			const tracked = jobsById.get(batch.jobId);
+			if (tracked && !this.activeJobsTracker.isOwnedByCurrentHost(tracked)) {
+				continue;
+			}
 			if (tracked?.backendMode === "hub" && tracked.conversationId) {
 				const liveHub = await this.agyServer.getLiveHub();
 				if (liveHub) {
@@ -2377,6 +2404,7 @@ export default class SlideFlowPlugin extends Plugin {
 		const archiveDir = resolveDreamInboxArchiveDir(this.settings.dreamInboxArchiveDir);
 		for (const job of trackedJobs) {
 			if (
+				!this.activeJobsTracker.isOwnedByCurrentHost(job) ||
 				job.source !== "dream_inbox" ||
 				job.status !== "running" ||
 				job.backendMode !== "hub" ||
@@ -2470,6 +2498,7 @@ export default class SlideFlowPlugin extends Plugin {
 		// Reconcile running script_watcher Hub jobs that survived an Obsidian reload
 		for (const job of trackedJobs) {
 			if (
+				!this.activeJobsTracker.isOwnedByCurrentHost(job) ||
 				job.source !== "script_watcher" ||
 				job.status !== "running" ||
 				job.backendMode !== "hub" ||
